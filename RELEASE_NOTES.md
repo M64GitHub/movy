@@ -1,3 +1,23 @@
+# movy v0.4.1 - DiffOutput on slow terminals
+
+A bug fix release: `DiffOutput` no longer leaves parts of the picture missing
+when the terminal falls behind. No API changes.
+
+- **Dropped frames lose nothing.** In `.threaded` mode, a popup or status line
+  that was drawn only once could stay missing when its frame was replaced by a
+  newer one. The newer frame now carries those rows too, without a full repaint.
+  Setting `force_full` after a drop is no longer needed.
+- **Whole frames on a non-blocking stdout.** The write waits for room instead of
+  cutting the frame off. After any other write error, the next frame repaints
+  everything.
+- **`deinit()` writes a frame that is still waiting**, so a program that draws
+  one frame and quits shows it. On a slow terminal, quitting can take one frame
+  longer.
+
+Everything new in v0.4.0 follows below.
+
+---
+
 # movy v0.4.0 - The Glyph Layer & VideoExport
 
 Text joins the pixel scene. Until now, text in movy lived *inside* the pixel
