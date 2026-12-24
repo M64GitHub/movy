@@ -218,7 +218,10 @@ The sections are being updated frequently.
 
 ## How movy is made
 
-I have been designing and writing movy since May 2025. Since v0.4.0, I also use
+It all started in December 2023 with [libtsprites](https://github.com/M64GitHub/libtsprites), my C++ library for
+truecolor terminal sprites, effects and animations.
+
+I have been designing and writing movy, in Zig, since May 2025. Since v0.4.0, I also use
 [Claude Code](https://claude.com/claude-code) for some of the work, such as bug fixes, tests and tools.
 
 ## Contributing
