@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.4.1 - DiffOutput on slow terminals
+
+A bug fix release: `DiffOutput` no longer leaves parts of the picture missing when the terminal falls behind. No API changes.
+
+### Fixes
+
+- **Rows of a dropped frame are no longer lost** (`.threaded` mode). When a new frame replaced one the terminal had not taken yet, the rows of the replaced frame counted as sent, and whatever was drawn only once (a popup, a dialog, a status line) stayed missing until it changed again. The new frame now carries those rows too, with their current content and without repainting everything. Setting `force_full` after a drop is no longer needed.
+- **Non-blocking stdout:** a frame is no longer cut off when the terminal is set to `O_NONBLOCK` (stdin and stdout of a tty share that flag); the write waits for room instead. After any other write error, the next frame repaints everything.
+- **`DiffOutput.deinit()` writes a frame that is still waiting** before it returns. Until now, a program that drew one frame and quit could show nothing. On a slow terminal, quitting can take one frame longer.
+
 ## v0.4.0 - The Glyph Layer & VideoExport
 
 Text joins the pixel scene. A new, optional `GlyphLayer` holds characters at terminal-cell resolution, kept separate from the half-block pixels and resolved over them at output time, so glow, gradients and trails show through behind text. It plugs into `DiffOutput`, `toAnsi()` and the `Frame` post-fx stack, costs nothing for programs that don't use it, and ships with the `glyph-decrypt` example, a full guide and a headless ANSI-to-PNG tool.
