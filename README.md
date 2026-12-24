@@ -216,6 +216,11 @@ The sections are being updated frequently.
 | [movycat](https://github.com/M64GitHub/movycat) | Terminal video player |<img width="1300" height="460" alt="459688245-d07e6ecd-2ee4-41f2-a82c-66096de14aed" src="https://github.com/user-attachments/assets/9b67e47b-30bd-4b04-bbd1-99869bba59e3" /> |
 | *Your project here?* |  | Post in the [Community Showcase Discussion](https://github.com/M64GitHub/movy/discussions/10)! |
 
+## How movy is made
+
+I have been designing and writing movy since May 2025. Since v0.4.0, I also use
+[Claude Code](https://claude.com/claude-code) for some of the work, such as bug fixes, tests and tools.
+
 ## Contributing
 
 movy is a work of love and dedicated vision, still evolving rapidly.
