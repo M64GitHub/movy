@@ -16,6 +16,8 @@
 //!   * .threaded mode - a writer thread owns the blocking write() with a
 //!     latest-wins mailbox: the render loop never blocks on the
 //!     terminal; if the terminal stalls, frames are dropped instead.
+//!     The rows of a dropped frame go out again with the frame that
+//!     replaces it, so nothing stays missing on a slow terminal.
 //!
 //! Usage (replaces `try screen.output()`):
 //!
@@ -28,6 +30,7 @@
 //!   * The output surface must keep its dimensions (no resize support).
 //!   * Set `force_full = true` to repaint everything (e.g. after the
 //!     terminal was cleared by something else).
+//!   * deinit() writes a frame that is still waiting before it returns.
 
 const std = @import("std");
 const movy = @import("../movy.zig");
@@ -103,6 +106,28 @@ inline fn putColor(
     i.* += 1;
 }
 
+/// Write all of `bytes`, also to a non-blocking fd: stdin and stdout of a
+/// tty share O_NONBLOCK, so a program that sets it on stdin gets it here.
+fn writeAll(fd: std.posix.fd_t, bytes: []const u8) !void {
+    var off: usize = 0;
+    while (off < bytes.len) {
+        const n = std.posix.write(fd, bytes[off..]) catch |err| switch (err) {
+            error.WouldBlock => {
+                var fds = [_]std.posix.pollfd{.{
+                    .fd = fd,
+                    .events = std.posix.POLL.OUT,
+                    .revents = 0,
+                }};
+                _ = try std.posix.poll(&fds, -1);
+                continue;
+            },
+            else => return err,
+        };
+        if (n == 0) return error.WriteZero;
+        off += n;
+    }
+}
+
 pub const DiffOutput = struct {
     allocator: std.mem.Allocator,
     w: usize, // surface width (terminal columns)
@@ -116,9 +141,14 @@ pub const DiffOutput = struct {
     prev_gbg: []Rgb = &.{},
     prev_gmode: []movy.core.GlyphBgMode = &.{},
     had_glyphs: bool = false,
+    /// rows this output() call emits, one flag per terminal row
+    dirty: []bool,
+    /// rows carried by the last frame handed to the writer thread
+    mailed: []bool,
     out: []u8,
     force_full: bool = true,
     mode: Mode,
+    fd: std.posix.fd_t,
     writer: ?*Writer = null,
 
     /// stats: terminal rows emitted by the last output() call
@@ -140,6 +170,16 @@ pub const DiffOutput = struct {
         h: usize,
         mode: Mode,
     ) !*DiffOutput {
+        return initFd(allocator, w, h, mode, std.posix.STDOUT_FILENO);
+    }
+
+    fn initFd(
+        allocator: std.mem.Allocator,
+        w: usize,
+        h: usize,
+        mode: Mode,
+        fd: std.posix.fd_t,
+    ) !*DiffOutput {
         const self = try allocator.create(DiffOutput);
         errdefer allocator.destroy(self);
         const n = w * h;
@@ -150,17 +190,21 @@ pub const DiffOutput = struct {
             .prev_colors = try allocator.alloc(Rgb, n),
             .prev_shadow = try allocator.alloc(u8, n),
             .prev_chars = try allocator.alloc(u21, n),
+            .dirty = try allocator.alloc(bool, h / 2),
+            .mailed = try allocator.alloc(bool, h / 2),
             // worst case ~56B/cell + per-row addressing overhead
             .out = try allocator.alloc(
                 u8,
                 w * (h / 2) * 56 + h * 24 + 64,
             ),
             .mode = mode,
+            .fd = fd,
         };
         @memset(self.prev_chars, 0);
         @memset(self.prev_shadow, 0);
+        @memset(self.mailed, false);
         if (mode == .threaded) {
-            self.writer = try Writer.init(allocator, self.out.len);
+            self.writer = try Writer.init(allocator, self.out.len, fd);
         }
         return self;
     }
@@ -171,11 +215,15 @@ pub const DiffOutput = struct {
         self.allocator.free(self.prev_shadow);
         self.allocator.free(self.prev_chars);
         self.freeGlyphState();
+        self.allocator.free(self.dirty);
+        self.allocator.free(self.mailed);
         self.allocator.free(self.out);
         self.allocator.destroy(self);
     }
 
     /// stats from the writer thread (threaded mode only)
+    /// Frames replaced by a newer one before they were written. Their rows
+    /// are not lost: the newer frame carries them.
     pub fn droppedFrames(self: *DiffOutput) u32 {
         return if (self.writer) |wr| wr.drops else 0;
     }
@@ -219,26 +267,26 @@ pub const DiffOutput = struct {
 
     /// Encode dirty rows of screen.output_surface and write them.
     pub fn output(self: *DiffOutput, screen: *movy.Screen) !void {
-        const surf = screen.output_surface;
-        try self.syncGlyphState(surf);
-        const bytes = self.build(
-            surf,
+        try self.outputSurface(
+            screen.output_surface,
             @intCast(screen.x + 1),
             @intCast(@divTrunc(screen.y, 2) + 1),
         );
+    }
+
+    fn outputSurface(self: *DiffOutput, surf: *movy.RenderSurface, origin_col: u32, origin_row: u32) !void {
+        try self.syncGlyphState(surf);
+        if (self.writer) |wr| {
+            // the rest of a frame got lost: nobody knows what is on screen
+            if (wr.failed.swap(false, .acq_rel)) self.force_full = true;
+        }
+        const bytes = self.build(surf, origin_col, origin_row);
         if (bytes.len == 0) return;
         if (self.writer) |wr| {
             wr.send(bytes);
         } else {
-            var off: usize = 0;
-            while (off < bytes.len) {
-                const n = try std.posix.write(
-                    std.posix.STDOUT_FILENO,
-                    bytes[off..],
-                );
-                if (n == 0) break;
-                off += n;
-            }
+            errdefer self.force_full = true;
+            try writeAll(self.fd, bytes);
         }
     }
 
@@ -250,6 +298,32 @@ pub const DiffOutput = struct {
             self.buildRows(true, surf, origin_col, origin_row)
         else
             self.buildRows(false, surf, origin_col, origin_row);
+    }
+
+    /// Flag the rows that differ from the previous frame (all of them with
+    /// force_full) in `dirty`. Returns false if there are none.
+    fn markDirty(self: *DiffOutput, comptime with_glyphs: bool, surf: *movy.RenderSurface) bool {
+        if (self.force_full) {
+            @memset(self.dirty, true);
+            return self.dirty.len != 0;
+        }
+        const w = self.w;
+        var any = false;
+        for (self.dirty, 0..) |*dirty, row| {
+            const up = (row * 2) * w;
+            const lo = up + w;
+            const same =
+                rgbRowEq(surf.color_map[up..][0..w], self.prev_colors[up..][0..w]) and
+                rgbRowEq(surf.color_map[lo..][0..w], self.prev_colors[lo..][0..w]) and
+                std.mem.eql(u8, surf.shadow_map[up..][0..w], self.prev_shadow[up..][0..w]) and
+                std.mem.eql(u8, surf.shadow_map[lo..][0..w], self.prev_shadow[lo..][0..w]) and
+                std.mem.eql(u21, surf.char_map[up..][0..w], self.prev_chars[up..][0..w]) and
+                std.mem.eql(u21, surf.char_map[lo..][0..w], self.prev_chars[lo..][0..w]) and
+                (!with_glyphs or glyphRowEq(surf.glyphs.?, self, row * w, w));
+            dirty.* = !same;
+            any = any or !same;
+        }
+        return any;
     }
 
     fn buildRows(
@@ -266,6 +340,19 @@ pub const DiffOutput = struct {
         var idx: usize = 0;
         self.rows_emitted = 0;
 
+        // Nothing changed: a frame still waiting in the mailbox stays there.
+        if (!self.markDirty(with_glyphs, surf)) return self.out[0..0];
+        if (self.writer) |wr| {
+            // This frame replaces one the terminal never got. prev_* already
+            // counts its rows as sent, so emit them again.
+            if (wr.takeBack()) {
+                for (self.dirty, self.mailed) |*dirty, mailed| {
+                    dirty.* = dirty.* or mailed;
+                }
+            }
+            @memcpy(self.mailed, self.dirty);
+        }
+
         var row: usize = 0;
         const text_rows = self.h / 2;
         while (row < text_rows) : (row += 1) {
@@ -274,17 +361,7 @@ pub const DiffOutput = struct {
             const gr = row * w; // glyph cell row start
             const g_chars: []const u21 = if (with_glyphs) gl.char_map[gr..][0..w] else &.{};
 
-            if (!self.force_full) {
-                const same =
-                    rgbRowEq(surf.color_map[up..][0..w], self.prev_colors[up..][0..w]) and
-                    rgbRowEq(surf.color_map[lo..][0..w], self.prev_colors[lo..][0..w]) and
-                    std.mem.eql(u8, surf.shadow_map[up..][0..w], self.prev_shadow[up..][0..w]) and
-                    std.mem.eql(u8, surf.shadow_map[lo..][0..w], self.prev_shadow[lo..][0..w]) and
-                    std.mem.eql(u21, surf.char_map[up..][0..w], self.prev_chars[up..][0..w]) and
-                    std.mem.eql(u21, surf.char_map[lo..][0..w], self.prev_chars[lo..][0..w]) and
-                    (!with_glyphs or glyphRowEq(gl, self, gr, w));
-                if (same) continue;
-            }
+            if (!self.dirty[row]) continue;
             self.rows_emitted += 1;
 
             // absolute cursor position: ESC[row;colH
@@ -438,9 +515,10 @@ pub const DiffOutput = struct {
 };
 
 /// Writer thread with a latest-wins mailbox: send() never blocks on the
-/// terminal; an unsent frame is replaced (dropped) by a newer one.
+/// terminal; an unsent frame is taken back (dropped) for a newer one.
 const Writer = struct {
     allocator: std.mem.Allocator,
+    fd: std.posix.fd_t,
     mutex: std.Thread.Mutex = .{},
     cond: std.Thread.Condition = .{},
     mailbox: []u8,
@@ -450,14 +528,17 @@ const Writer = struct {
     stop: bool = false,
     thread: ?std.Thread = null,
 
+    /// a write failed and the rest of its frame is lost
+    failed: std.atomic.Value(bool) = .init(false),
     drops: u32 = 0,
     last_write_ms: f64 = 0,
 
-    fn init(allocator: std.mem.Allocator, cap: usize) !*Writer {
+    fn init(allocator: std.mem.Allocator, cap: usize, fd: std.posix.fd_t) !*Writer {
         const self = try allocator.create(Writer);
         errdefer allocator.destroy(self);
         self.* = .{
             .allocator = allocator,
+            .fd = fd,
             .mailbox = try allocator.alloc(u8, cap),
             .standby = try allocator.alloc(u8, cap),
         };
@@ -476,10 +557,23 @@ const Writer = struct {
         self.allocator.destroy(self);
     }
 
+    /// Empty the mailbox for a newer frame. Returns false if there was
+    /// nothing in it. Under the lock run() swaps buffers with, so a frame is
+    /// either taken back or written, never both.
+    fn takeBack(self: *Writer) bool {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        if (!self.pending) return false;
+        self.pending = false;
+        self.drops +%= 1;
+        return true;
+    }
+
+    /// The mailbox must be empty: build() takes a waiting frame back first.
     fn send(self: *Writer, bytes: []const u8) void {
         if (bytes.len == 0) return;
         self.mutex.lock();
-        if (self.pending) self.drops +%= 1;
+        std.debug.assert(!self.pending);
         const n = @min(bytes.len, self.mailbox.len);
         @memcpy(self.mailbox[0..n], bytes[0..n]);
         self.mail_len = n;
@@ -494,7 +588,8 @@ const Writer = struct {
             while (!self.pending and !self.stop) {
                 self.cond.wait(&self.mutex);
             }
-            if (self.stop) {
+            // stop, but not before a frame that is still waiting is written
+            if (!self.pending) {
                 self.mutex.unlock();
                 return;
             }
@@ -507,15 +602,7 @@ const Writer = struct {
             self.mutex.unlock();
 
             var timer = std.time.Timer.start() catch null;
-            var off: usize = 0;
-            while (off < len) {
-                const n = std.posix.write(
-                    std.posix.STDOUT_FILENO,
-                    buf[off..len],
-                ) catch break;
-                if (n == 0) break;
-                off += n;
-            }
+            writeAll(self.fd, buf[0..len]) catch self.failed.store(true, .release);
             if (timer) |*t| {
                 self.last_write_ms =
                     @as(f64, @floatFromInt(t.read())) / 1_000_000.0;
@@ -596,4 +683,172 @@ test "DiffOutput: glyph over transparent pixels uses the default bg" {
     gl.put(0, 0, 'q', .{ .r = 1 });
     const out = try testFrame(dout, surf);
     try testing.expect(std.mem.indexOf(u8, out, "\x1b[38;2;1;0;0m\x1b[49mq") != null);
+}
+
+/// A pipe filled to the brim: writes to it block until somebody reads.
+const StalledPipe = struct {
+    r: std.posix.fd_t,
+    w: std.posix.fd_t,
+    junk: usize = 0,
+
+    fn init() !StalledPipe {
+        const p = try std.posix.pipe();
+        var self: StalledPipe = .{ .r = p[0], .w = p[1] };
+        try setNonBlocking(self.w, true);
+        const fill = [_]u8{'#'} ** 4096;
+        for ([_]usize{ fill.len, 1 }) |step| {
+            while (std.posix.write(self.w, fill[0..step])) |n| {
+                self.junk += n;
+            } else |err| if (err != error.WouldBlock) return err;
+        }
+        try setNonBlocking(self.w, false);
+        return self;
+    }
+
+    /// Read the filling, so that writes go through again.
+    fn drain(self: *StalledPipe) !void {
+        var buf: [4096]u8 = undefined;
+        while (self.junk > 0) {
+            self.junk -= try std.posix.read(self.r, buf[0..@min(buf.len, self.junk)]);
+        }
+    }
+};
+
+fn setNonBlocking(fd: std.posix.fd_t, on: bool) !void {
+    const bit: usize = @as(u32, @bitCast(std.posix.O{ .NONBLOCK = true }));
+    const flags = try std.posix.fcntl(fd, std.posix.F.GETFL, 0);
+    _ = try std.posix.fcntl(fd, std.posix.F.SETFL, if (on) flags | bit else flags & ~bit);
+}
+
+/// Wait until the writer thread has picked up the frame in the mailbox.
+fn waitPickedUp(wr: *Writer) !void {
+    for (0..5000) |_| {
+        wr.mutex.lock();
+        const pending = wr.pending;
+        wr.mutex.unlock();
+        if (!pending) return;
+        std.Thread.sleep(std.time.ns_per_ms);
+    }
+    return error.WriterStuck;
+}
+
+test "DiffOutput: rows of a dropped frame go out with the next one" {
+    const a = testing.allocator;
+    const col: Rgb = .{ .r = 9 };
+    const surf = try movy.RenderSurface.init(a, 4, 8, .{}); // 4 cols x 4 rows
+    defer surf.deinit(a);
+    var pipe = try StalledPipe.init();
+    var r_open = true;
+    defer if (r_open) std.posix.close(pipe.r);
+    const dout = try DiffOutput.initFd(a, 4, 8, .threaded, pipe.w);
+    const wr = dout.writer.?;
+    var alive = true;
+    errdefer if (alive) {
+        std.posix.close(pipe.r); // unblocks the writer thread
+        r_open = false;
+        dout.deinit();
+        std.posix.close(pipe.w);
+    };
+
+    // the terminal hangs in the middle of the first frame
+    try dout.outputSurface(surf, 1, 1);
+    try testing.expectEqual(@as(usize, 4), dout.rows_emitted);
+    try waitPickedUp(wr);
+
+    // a popup, drawn once, waits in the mailbox
+    surf.putUtf8XY('P', 0, 2, col, col);
+    try dout.outputSurface(surf, 1, 1);
+    try testing.expectEqual(@as(usize, 1), dout.rows_emitted);
+
+    // a frame without changes leaves it there
+    try dout.outputSurface(surf, 1, 1);
+    try testing.expectEqual(@as(usize, 0), dout.rows_emitted);
+    try testing.expectEqual(@as(u32, 0), dout.droppedFrames());
+
+    // frames that replace it carry its row on, however many there are
+    for ([_]u21{ 'x', 'y' }, 1..) |ch, drops| {
+        surf.putUtf8XY(ch, 0, 0, col, col);
+        try dout.outputSurface(surf, 1, 1);
+        try testing.expectEqual(@as(usize, 2), dout.rows_emitted);
+        try testing.expectEqual(@as(u32, @intCast(drops)), dout.droppedFrames());
+    }
+
+    // once the terminal has caught up, only changed rows are sent again
+    try pipe.drain();
+    try waitPickedUp(wr);
+    surf.putUtf8XY('z', 0, 3, col, col);
+    try dout.outputSurface(surf, 1, 1);
+    try testing.expectEqual(@as(usize, 1), dout.rows_emitted);
+
+    // deinit() writes what is still waiting
+    alive = false;
+    dout.deinit();
+    std.posix.close(pipe.w);
+    var buf: [4096]u8 = undefined;
+    var len: usize = 0;
+    while (true) {
+        const n = try std.posix.read(pipe.r, buf[len..]);
+        if (n == 0) break;
+        len += n;
+    }
+    for ([_][]const u8{ "P", "y", "z" }) |ch| {
+        try testing.expectEqual(@as(usize, 1), std.mem.count(u8, buf[0..len], ch));
+    }
+    try testing.expect(std.mem.indexOf(u8, buf[0..len], "x") == null);
+}
+
+test "DiffOutput: a failed write repaints everything" {
+    const a = testing.allocator;
+    const surf = try movy.RenderSurface.init(a, 4, 8, .{});
+    defer surf.deinit(a);
+    const p = try std.posix.pipe();
+    defer std.posix.close(p[1]);
+    std.posix.close(p[0]); // nobody reads: every write fails
+
+    const sync = try DiffOutput.initFd(a, 4, 8, .sync, p[1]);
+    defer sync.deinit();
+    const threaded = try DiffOutput.initFd(a, 4, 8, .threaded, p[1]);
+    defer threaded.deinit();
+    for (0..2) |_| {
+        try testing.expectError(error.BrokenPipe, sync.outputSurface(surf, 1, 1));
+        try testing.expectEqual(@as(usize, 4), sync.rows_emitted);
+
+        try threaded.outputSurface(surf, 1, 1);
+        try testing.expectEqual(@as(usize, 4), threaded.rows_emitted);
+        for (0..5000) |_| {
+            if (threaded.writer.?.failed.load(.acquire)) break;
+            std.Thread.sleep(std.time.ns_per_ms);
+        } else return error.WriterStuck;
+    }
+}
+
+test "DiffOutput: a non-blocking terminal gets whole frames" {
+    const a = testing.allocator;
+    const surf = try movy.RenderSurface.init(a, 100, 100, .{});
+    defer surf.deinit(a);
+    @memset(surf.shadow_map, 255);
+    for (surf.color_map, 0..) |*c, i| c.* = .{ .r = @truncate(i *% 7), .g = @truncate(i *% 13) };
+
+    const p = try std.posix.pipe();
+    defer std.posix.close(p[0]);
+    defer std.posix.close(p[1]);
+    try setNonBlocking(p[1], true);
+
+    const ref = try DiffOutput.initSize(a, 100, 100, .sync);
+    defer ref.deinit();
+    const want = try testFrame(ref, surf);
+    try testing.expect(want.len > 100_000); // more than a pipe holds
+
+    const dout = try DiffOutput.initFd(a, 100, 100, .threaded, p[1]);
+    defer dout.deinit();
+    try dout.outputSurface(surf, 1, 1);
+    const got = try a.alloc(u8, want.len);
+    defer a.free(got);
+    var len: usize = 0;
+    while (len < got.len) {
+        var fds = [_]std.posix.pollfd{.{ .fd = p[0], .events = std.posix.POLL.IN, .revents = 0 }};
+        if (try std.posix.poll(&fds, 5000) == 0) return error.FrameCutOff;
+        len += try std.posix.read(p[0], got[len..]);
+    }
+    try testing.expectEqualSlices(u8, want, got);
 }
