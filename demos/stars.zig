@@ -11,7 +11,7 @@
 
 const std = @import("std");
 const movy = @import("movy");
-const Starfield = @import("Starfield.zig").Starfield;
+const Starfield = @import("StarField.zig").Starfield;
 
 pub fn main() !void {
     // -- Init

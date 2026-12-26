@@ -239,7 +239,7 @@ const Game = struct {
     obstacle: Obstacle,
     score: usize = 0,
     game_over: bool = false,
-    random: std.Random,
+    prng: std.Random.DefaultPrng,
     screen: *movy.Screen,
 
     pub fn init(allocator: std.mem.Allocator, screen: *movy.Screen) !Game {
@@ -301,7 +301,7 @@ const Game = struct {
             .player = player,
             .projectiles = projectiles,
             .obstacle = obstacle,
-            .random = random,
+            .prng = prng,
             .screen = screen,
         };
     }
@@ -316,7 +316,7 @@ const Game = struct {
             proj.update();
         }
 
-        self.obstacle.update(self.random);
+        self.obstacle.update(self.prng.random());
 
         // Check for hits and game over
         self.checkCollisions();
@@ -352,7 +352,7 @@ const Game = struct {
                 proj.active = false;
                 // Respawn obstacle at random x position, top of screen
                 self.obstacle.x =
-                    self.random.intRangeAtMost(i32, 0, screen_width - 16);
+                    self.prng.random().intRangeAtMost(i32, 0, screen_width - 16);
                 self.obstacle.y = -16;
                 self.score += POINTS_PER_HIT;
                 break;

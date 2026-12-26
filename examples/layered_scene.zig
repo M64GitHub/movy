@@ -32,11 +32,11 @@ pub fn main() !void {
     try screen.renderInit();
 
     // Layer 0: Background (loaded from PNG)
-    // If you have a background.png in assets/, it will be loaded
-    // Otherwise, we create a simple colored background
+    // If the file is not found (the path is relative to the folder you start
+    // from), we create a simple colored background instead
     var background = movy.RenderSurface.createFromPng(
         allocator,
-        "assets/movy.png",
+        "examples/assets/movy.png",
     ) catch try movy.RenderSurface.init(
         allocator,
         80,
@@ -49,7 +49,7 @@ pub fn main() !void {
     // Layer 10: Player sprite (also from PNG or fallback)
     var player = movy.RenderSurface.createFromPng(
         allocator,
-        "assets/alien.png",
+        "examples/assets/alien.png",
     ) catch try movy.RenderSurface.init(
         allocator,
         15,

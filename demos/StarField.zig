@@ -224,16 +224,15 @@ pub const Starfield = struct {
                         if (star.flashy_ani_frame > star.flashy_speed) {
                             star.flashy_ani_frame = 0;
 
-                            // start/advance ani
-                            star.flashy_char = dot_char_ani[star.flashy_idx];
-                            star.flashy_brightness =
-                                brightnesses[star.flashy_idx];
-
-                            // advance ani
-                            star.flashy_idx += 1;
-
-                            // reset to 0 if at end
-                            if (star.flashy_idx >= dot_char_ani.len + 1) {
+                            if (star.flashy_idx < dot_char_ani.len) {
+                                // start/advance ani
+                                star.flashy_char =
+                                    dot_char_ani[star.flashy_idx];
+                                star.flashy_brightness =
+                                    brightnesses[star.flashy_idx];
+                                star.flashy_idx += 1;
+                            } else {
+                                // reset to 0 at the end
                                 star.flashy_idx = 0;
                                 star.flashy_frame = 0;
                                 star.flashy_char = dot_char;

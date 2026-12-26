@@ -40,7 +40,7 @@ pub fn main() !void {
     // - Sets dimensions to match the PNG file
     var sprite_surface = try movy.RenderSurface.createFromPng(
         allocator,
-        "assets/movy.png",  // Load the movy logo
+        "examples/assets/movy.png", // Load the movy logo
     );
     defer sprite_surface.deinit(allocator);
 
@@ -65,7 +65,7 @@ pub fn main() !void {
     const black = movy.core.types.Rgb{ .r = 0, .g = 0, .b = 0 };
 
     _ = text_surface.putStrXY(
-        "PNG Loader Example - Image loaded from assets/movy.png",
+        "PNG Loader Example - Image loaded from examples/assets/movy.png",
         0,
         0,  // Even y coordinate
         white,
