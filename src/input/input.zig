@@ -280,6 +280,22 @@ fn split(bytes: []const u8) ?Piece {
     }
 }
 
+/// True for a report of mouse movement with no button held.
+fn isHover(bytes: []const u8) bool {
+    return std.mem.startsWith(u8, bytes, "\x1b[<35;") and
+        parseMouse(bytes) != null;
+}
+
+/// True if bytes start with two hover reports in a row. The first one says
+/// where the mouse no longer is. An app that takes one event per frame
+/// would otherwise fall behind a moving mouse, and its keys with it.
+fn isOutdated(bytes: []const u8, first: Piece) bool {
+    if (!isHover(bytes[0..first.len])) return false;
+    const rest = bytes[first.len..];
+    const second = split(rest) orelse return false;
+    return isHover(rest[0..second.len]);
+}
+
 /// The bytes that came from the terminal and are not handed out yet. New
 /// ones only ever go behind the unread ones, and events are taken from the
 /// front in the order they came: a slow frame delays keys, it does not
@@ -330,6 +346,7 @@ const Queue = struct {
             };
             const bytes = unread[0..piece.len];
             self.start += piece.len;
+            if (isOutdated(unread, piece)) continue;
 
             switch (piece.kind) {
                 .byte => return .{ .key = parseByte(bytes) },
@@ -352,11 +369,12 @@ const Queue = struct {
         while (split(self.buf[at..self.end])) |piece| {
             const stop = at + piece.len;
             if (parseMouse(self.buf[at..stop]) != null) {
+                const outdated = isOutdated(self.buf[at..self.end], piece);
                 // Bring the report to the front, the keys move behind it.
                 const span = self.buf[self.start..stop];
                 std.mem.rotate(u8, span, at - self.start);
                 self.start += piece.len;
-                return parseMouse(span[0..piece.len]);
+                if (!outdated) return parseMouse(span[0..piece.len]);
             }
             at = stop;
         }
@@ -382,6 +400,11 @@ var queue: Queue = .{};
 
 /// Gets the next key or mouse event from the terminal, in the order they
 /// came, returning null if none is available. Never waits.
+///
+/// Call it in a loop until it returns null, once per frame: an app that
+/// takes a single event per frame falls behind when more than that arrive.
+/// Of several mouse movements waiting in a row, only the last is reported;
+/// clicks, the wheel and movement with a button held are all there.
 ///
 /// Without the kitty protocol, the ESC key cannot be told from the start
 /// of a sequence right away: it arrives with the first call that comes
@@ -1255,7 +1278,7 @@ const samples = [_]Sample{
     .{ .bytes = "\x1b[115;5u", .event = "CtrlChar's'" },
     .{ .bytes = "\x1b[27u", .event = "Escape" },
     .{ .bytes = "\x1b[27;1:3u", .event = "Escape:Release" },
-    .{ .bytes = "\x1b[<35;10;20M", .event = "mouse Move 9,19" },
+    .{ .bytes = "\x1b[<32;10;20M", .event = "mouse Move 9,19" }, // drag
     .{ .bytes = "\x1b[<0;1;1M", .event = "mouse Down 0,0" },
     .{ .bytes = "\x1b[<0;1;1m", .event = "mouse Up 0,0" },
     .{ .bytes = "\x1b[?62;4c", .event = "Other" }, // a late DA reply
@@ -1562,6 +1585,29 @@ test "queue: nextMouse leaves the keys, in order" {
         "Char'a' | Down | Char'b' | PageDown",
         log.text.items,
     );
+}
+
+test "queue: only the last of several mouse movements in a row" {
+    try expectEvents(
+        "mouse Move 2,2 | Char'a' | mouse Move 3,3 | mouse Down 3,3",
+        &.{"\x1b[<35;1;1M\x1b[<35;2;2M\x1b[<35;3;3Ma" ++
+            "\x1b[<35;4;4M\x1b[<0;4;4M"},
+    );
+    // with a button held, every point of the line counts
+    try expectEvents(
+        "mouse Move 0,0 | mouse Move 1,1 | mouse Move 2,2",
+        &.{"\x1b[<32;1;1M\x1b[<32;2;2M\x1b[<32;3;3M"},
+    );
+    // one whose end is not there yet replaces nothing
+    try expectEvents(
+        "mouse Move 0,0 | mouse Move 1,1",
+        &.{ "\x1b[<35;1;1M\x1b[<35;2", ";2M" },
+    );
+
+    var q: Queue = .{};
+    _ = q.push("\x1b[<35;1;1M\x1b[<35;2;2Ma\x1b[<35;3;3M", 0);
+    try testing.expectEqual(@as(i32, 1), q.nextMouse().?.x);
+    try testing.expectEqual(@as(i32, 2), q.nextMouse().?.x);
 }
 
 test "queue: numbers out of range are no event and no crash" {
