@@ -311,6 +311,8 @@ pub const Sprite = struct {
         self.frame_set.deinit(allocator);
         self.output_surface.deinit(allocator);
         if (self.name.len > 0) allocator.free(self.name);
+        var names = self.animations.keyIterator();
+        while (names.next()) |name| allocator.free(name.*);
         self.animations.deinit();
         allocator.destroy(self);
     }
@@ -400,7 +402,12 @@ pub const Sprite = struct {
         name: []const u8,
         anim: FrameAnimation,
     ) !void {
+        if (self.animations.getPtr(name)) |existing| {
+            existing.* = anim;
+            return;
+        }
         const myname = try allocator.dupe(u8, name);
+        errdefer allocator.free(myname);
         try self.animations.put(myname, anim);
     }
 
@@ -1304,4 +1311,16 @@ test "Sprite split functions preserve char_map" {
             );
         }
     }
+}
+
+test "Sprite.deinit frees the animation names, also of one added twice" {
+    const testing = std.testing;
+    const sprite = try Sprite.init(testing.allocator, 4, 4, "test");
+    defer sprite.deinit(testing.allocator);
+
+    const anim = Sprite.FrameAnimation.init(1, 1, .loopForward, 1);
+    try sprite.addAnimation(testing.allocator, "idle", anim);
+    try sprite.addAnimation(testing.allocator, "idle", anim);
+    try sprite.startAnimation("idle");
+    try testing.expectEqual(@as(usize, 1), sprite.animations.count());
 }

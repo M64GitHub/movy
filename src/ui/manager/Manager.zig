@@ -383,7 +383,8 @@ pub const Manager = struct {
         }
 
         for (self.sprites.items) |sprite| {
-            try self.screen.addRenderSurface(self.allocator, 
+            try self.screen.addRenderSurface(
+                self.allocator,
                 // try sprite.getCurrentFrameSurface(),
                 sprite.output_surface,
             );
@@ -413,17 +414,20 @@ pub const Manager = struct {
     }
 
     /// Get the x and y position as Position2D for the topleft corner of a
-    /// rectangle (window, sprite, ...) of dimensions widht and height.
+    /// rectangle (window, sprite, ...) of dimensions width and height.
+    /// Negative if the rectangle is larger than the screen.
     pub fn getCenterCoords(
         self: *Manager,
         width: usize,
         height: usize,
     ) movy.ui.Position2D {
         const center_x: i32 =
-            @divTrunc(@as(i32, @intCast(self.screen.width() - width)), 2);
+            @divTrunc(@as(i32, @intCast(self.screen.width())) -
+            @as(i32, @intCast(width)), 2);
 
         const center_y: i32 =
-            @divTrunc(@as(i32, @intCast(self.screen.height() - height)), 2);
+            @divTrunc(@as(i32, @intCast(self.screen.height())) -
+            @as(i32, @intCast(height)), 2);
 
         return movy.ui.Position2D{
             .x = center_x,

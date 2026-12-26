@@ -577,7 +577,7 @@ pub const StyledTextBuffer = struct {
         const max_index = self.last_char_idx;
         var i: usize = 0;
 
-        while (i <= max_index - start_keyword.len + 1) {
+        while (i + start_keyword.len <= text_len) {
             // Look for the start keyword
             if (i + start_keyword.len > self.text.len) break;
 
@@ -602,7 +602,7 @@ pub const StyledTextBuffer = struct {
             var found_end: bool = false;
             var end_idx: usize = 0;
 
-            while (i <= max_index - end_keyword.len + 1) {
+            while (i + end_keyword.len <= text_len) {
                 if (i + end_keyword.len > self.text.len) break;
 
                 found_end = true;
@@ -676,7 +676,7 @@ pub const StyledTextBuffer = struct {
 
         var i: usize = 0;
 
-        while (i <= self.last_char_idx - keyword_len + 1) {
+        while (i + keyword_len <= text_len) {
             // Make sure we have enough space left to match the keyword
             if (i + keyword_len > self.text.len) break;
 
@@ -719,7 +719,7 @@ pub const StyledTextBuffer = struct {
 
         var i: usize = 0;
 
-        while (i <= self.last_char_idx - keyword_len + 1) {
+        while (i + keyword_len <= text_len) {
             // Start of line?
             const is_line_start = i == 0 or self.text[i - 1].char == '\n';
 
@@ -797,10 +797,9 @@ pub const StyledTextBuffer = struct {
         const text_len = self.last_char_idx + 1;
         if (start_keyword.len == 0 or text_len < start_keyword.len) return;
 
-        const max_index = self.last_char_idx;
         var i: usize = 0;
 
-        while (i <= max_index - start_keyword.len + 1) {
+        while (i + start_keyword.len <= text_len) {
             // Look for start keyword
             if (i + start_keyword.len > self.text.len) break;
 
@@ -824,7 +823,7 @@ pub const StyledTextBuffer = struct {
             var found_end = false;
             var end_idx: usize = 0;
 
-            while (i <= max_index - end_keyword.len + 1) {
+            while (i + end_keyword.len <= text_len) {
                 if (i + end_keyword.len > self.text.len) break;
 
                 found_end = true;
@@ -1422,3 +1421,104 @@ pub const StyledTextBuffer = struct {
         };
     }
 };
+
+// Tests
+
+const testing = std.testing;
+
+const test_fg = Rgb{ .r = 1, .g = 2, .b = 3 };
+const test_bg = Rgb{ .r = 4, .g = 5, .b = 6 };
+
+/// Runs every highlighter that looks for a keyword, with keywords shorter
+/// and longer than the text.
+fn styleEverything(buf: *StyledTextBuffer) void {
+    const theme = movy.ui.ColorTheme.initTokyoNightStorm();
+    for ([_][]const u8{ "'", "**", "```", "```zig" }) |word| {
+        buf.highlightKeyword(word, test_fg, test_bg);
+        buf.styleUntilLineEnd(word, test_fg, test_bg);
+        buf.styleLineStartingWith(word, test_fg, test_bg);
+        for ([_]bool{ true, false }) |include| {
+            for ([_]bool{ true, false }) |require| {
+                buf.highlightBetweenKeywords(
+                    word,
+                    "```",
+                    test_fg,
+                    test_bg,
+                    include,
+                    require,
+                );
+            }
+        }
+        buf.highlightLanguageBlock(
+            word,
+            "```",
+            theme,
+            StyledTextBuffer.highlightZigSlice,
+        );
+    }
+}
+
+test "highlighting a text shorter than the keyword does not overflow" {
+    var buf = try StyledTextBuffer.init(testing.allocator, 64);
+    defer buf.deinit(testing.allocator);
+
+    // typed and deleted again, so that every length and every unfinished
+    // marker comes by
+    const text = "h **b** 'x'\n# t\n```zig\nconst a = 1;\n```\n**";
+    styleEverything(&buf);
+    for (text) |char| {
+        buf.appendChar(char);
+        styleEverything(&buf);
+    }
+    for (text) |_| {
+        buf.backSpace();
+        styleEverything(&buf);
+    }
+    try testing.expect(buf.is_empty);
+}
+
+test "highlightBetweenKeywords reaches the last character" {
+    var buf = try StyledTextBuffer.init(testing.allocator, 8);
+    defer buf.deinit(testing.allocator);
+
+    try buf.setTextFromAscii("a**b**");
+    buf.highlightBetweenKeywords("**", "**", test_fg, test_bg, true, true);
+    try testing.expectEqual(@as(?Rgb, null), buf.text[0].fg);
+    for (buf.text[1..6]) |char| try testing.expectEqual(test_fg, char.fg.?);
+}
+
+test "random editing stays inside the buffer" {
+    var buf = try StyledTextBuffer.init(testing.allocator, 24);
+    defer buf.deinit(testing.allocator);
+    var prng = std.Random.DefaultPrng.init(64);
+    const random = prng.random();
+
+    for (0..20_000) |_| {
+        switch (random.uintLessThan(u8, 18)) {
+            0...3 => {
+                // what TextWindow does with a typed character
+                const char = "ab '*`#\n"[random.uintLessThan(usize, 8)];
+                if (buf.cursorAtInsertPos())
+                    buf.appendChar(char)
+                else
+                    buf.insertChar(char);
+            },
+            4...6 => buf.backSpace(),
+            7 => buf.insertTab(),
+            8 => buf.cursorLeft(),
+            9 => buf.cursorRight(),
+            10 => buf.cursorUp(),
+            11 => buf.cursorDown(),
+            12 => buf.cursorToLineStart(),
+            13 => buf.cursorToLineEnd(),
+            14 => buf.cursorWordLeft(),
+            15 => buf.cursorWordRight(),
+            16 => buf.cursorShiftLeft(),
+            else => buf.cursorShiftRight(),
+        }
+        styleEverything(&buf);
+        _ = buf.getCharUnderCursor();
+        try testing.expect(buf.last_char_idx < buf.text.len);
+        try testing.expect(buf.cursor_idx <= buf.last_char_idx + 1);
+    }
+}

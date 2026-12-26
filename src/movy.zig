@@ -67,4 +67,5 @@ test {
     _ = @import("animation/IndexAnimator.zig");
     _ = @import("render/RenderEngine.zig");
     _ = @import("input/input.zig");
+    _ = @import("ui/core/StyledTextBuffer.zig");
 }

@@ -94,12 +94,12 @@ pub const RenderEngine = struct {
             const x_end = if (surface_in.x < 0)
                 @min(in_w, out_w + @as(usize, @intCast(-surface_in.x)))
             else
-                @min(in_w, out_w - @as(usize, @intCast(surface_in.x)));
+                @min(in_w, out_w -| @as(usize, @intCast(surface_in.x)));
 
             const y_end = if (surface_in.y < 0)
                 @min(in_h, out_h + @as(usize, @intCast(-surface_in.y)))
             else
-                @min(in_h, out_h - @as(usize, @intCast(surface_in.y)));
+                @min(in_h, out_h -| @as(usize, @intCast(surface_in.y)));
 
             // Hoist invariant calculations outside inner loops
             const x_offset = surface_in.x;
@@ -187,12 +187,12 @@ pub const RenderEngine = struct {
             const x_end = if (surface_in.x < 0)
                 @min(in_w, out_w + @as(usize, @intCast(-surface_in.x)))
             else
-                @min(in_w, out_w - @as(usize, @intCast(surface_in.x)));
+                @min(in_w, out_w -| @as(usize, @intCast(surface_in.x)));
 
             const y_end = if (surface_in.y < 0)
                 @min(in_h, out_h + @as(usize, @intCast(-surface_in.y)))
             else
-                @min(in_h, out_h - @as(usize, @intCast(surface_in.y)));
+                @min(in_h, out_h -| @as(usize, @intCast(surface_in.y)));
 
             // Hoist invariant calculations outside inner loops
             const x_offset = surface_in.x;
@@ -289,12 +289,12 @@ pub const RenderEngine = struct {
             const x_end = if (surface_in.x < 0)
                 @min(in_w, out_w + @as(usize, @intCast(-surface_in.x)))
             else
-                @min(in_w, out_w - @as(usize, @intCast(surface_in.x)));
+                @min(in_w, out_w -| @as(usize, @intCast(surface_in.x)));
 
             const y_end = if (surface_in.y < 0)
                 @min(in_h, out_h + @as(usize, @intCast(-surface_in.y)))
             else
-                @min(in_h, out_h - @as(usize, @intCast(surface_in.y)));
+                @min(in_h, out_h -| @as(usize, @intCast(surface_in.y)));
 
             // Hoist invariant calculations outside inner loops
             const x_offset = surface_in.x;
@@ -386,12 +386,12 @@ pub const RenderEngine = struct {
             const x_end = if (surface_in.x < 0)
                 @min(in_w, out_w + @as(usize, @intCast(-surface_in.x)))
             else
-                @min(in_w, out_w - @as(usize, @intCast(surface_in.x)));
+                @min(in_w, out_w -| @as(usize, @intCast(surface_in.x)));
 
             const y_end = if (surface_in.y < 0)
                 @min(in_h, out_h + @as(usize, @intCast(-surface_in.y)))
             else
-                @min(in_h, out_h - @as(usize, @intCast(surface_in.y)));
+                @min(in_h, out_h -| @as(usize, @intCast(surface_in.y)));
 
             // Hoist invariant calculations outside inner loops
             const x_offset = surface_in.x;
@@ -464,12 +464,12 @@ pub const RenderEngine = struct {
         const x_end = if (surface_in.x < 0)
             @min(in_w, out_w + @as(usize, @intCast(-surface_in.x)))
         else
-            @min(in_w, out_w - @as(usize, @intCast(surface_in.x)));
+            @min(in_w, out_w -| @as(usize, @intCast(surface_in.x)));
 
         const y_end = if (surface_in.y < 0)
             @min(in_h, out_h + @as(usize, @intCast(-surface_in.y)))
         else
-            @min(in_h, out_h - @as(usize, @intCast(surface_in.y)));
+            @min(in_h, out_h -| @as(usize, @intCast(surface_in.y)));
 
         // Hoist invariant calculations outside inner loops
         const x_offset = surface_in.x;
@@ -1018,4 +1018,49 @@ test "RenderEngine: blendPixelToBg fast paths work correctly" {
     try testing.expectEqual(@as(u8, 128), result_semi.r); // (255*128 + 0*127)/255
     try testing.expectEqual(@as(u8, 0), result_semi.g);
     try testing.expectEqual(@as(u8, 127), result_semi.b); // (0*128 + 255*127)/255
+}
+
+test "RenderEngine: a surface is clipped at any position, also outside" {
+    const testing = std.testing;
+    const Surface = movy.core.RenderSurface;
+    const black = movy.core.types.Rgb{ .r = 0, .g = 0, .b = 0 };
+    const red = movy.core.types.Rgb{ .r = 255, .g = 0, .b = 0 };
+
+    const output = try Surface.init(testing.allocator, 8, 6, black);
+    defer output.deinit(testing.allocator);
+    const sprite = try Surface.init(testing.allocator, 3, 2, red);
+    defer sprite.deinit(testing.allocator);
+    @memset(sprite.shadow_map, 255);
+    const sprites = [_]*Surface{sprite};
+
+    // from left of and above the output to right of and below it
+    var y: i32 = -4;
+    while (y <= 9) : (y += 1) {
+        var x: i32 = -5;
+        while (x <= 11) : (x += 1) {
+            sprite.x = x;
+            sprite.y = y;
+            for (0..5) |variant| {
+                @memset(output.color_map, black);
+                @memset(output.shadow_map, 0);
+                switch (variant) {
+                    0 => RenderEngine.render(&sprites, output),
+                    1 => RenderEngine.renderWithAlpha(&sprites, output),
+                    2 => RenderEngine.renderWithAlphaToBg(&sprites, output),
+                    3 => RenderEngine.renderOver(&sprites, output),
+                    else => RenderEngine.renderSurfaceOver(sprite, output),
+                }
+                for (output.color_map, 0..) |color, i| {
+                    const px: i32 = @intCast(i % output.w);
+                    const py: i32 = @intCast(i / output.w);
+                    const inside = px >= x and px < x + 3 and
+                        py >= y and py < y + 2;
+                    try testing.expectEqual(
+                        if (inside) red else black,
+                        color,
+                    );
+                }
+            }
+        }
+    }
 }
