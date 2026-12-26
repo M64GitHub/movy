@@ -1,5 +1,21 @@
 # Changelog
 
+## v0.4.3 - The Old Demos Run Again
+
+A bug fix release. Since v0.3.1 a plain `zig build` makes a Debug build, and Debug builds stop at integer overflows that ReleaseFast silently wraps. Several old ones were still in the engine and in the demos. No API changes.
+
+### Fixes
+
+- **`RenderEngine`: a surface completely below or to the right of the output** no longer stops a Debug build. All five render functions that clip had this.
+- **`StyledTextBuffer` / `TextWindow`: highlighting a text shorter than the keyword** no longer stops a Debug build. Typing the first character into a `TextWindow` was enough.
+- **`Manager.getCenterCoords()`** returns a negative position when the rectangle is larger than the screen, instead of overflowing.
+- **`Sprite.deinit()` frees the names of its animations**, and adding an animation under an existing name no longer leaks.
+- **Demos and examples:** `simple_game` crashed at start, `stars` after a moment (and did not build on case-sensitive file systems), `win_demo` in an 80x24 terminal. `png_loader` and `layered_scene` did not find their images.
+
+### Behavior changes
+
+- **`movy.input` reports only the last of several mouse movements waiting in a row** (movement without a button held). v0.4.2 stopped throwing input away, so a program that takes a single event per frame fell behind a moving mouse, and its keys with it: ESC could take a second or more. Keys, clicks, the wheel and movement with a button held are all still reported. The best way to read input is a loop, `while (try movy.input.get()) |event|`, once per frame.
+
 ## v0.4.2 - No Lost Keys
 
 A bug fix release: `movy.input` no longer loses keys when a frame takes long or keys arrive close together. No API changes. macOS and Linux; the Windows code is unchanged.

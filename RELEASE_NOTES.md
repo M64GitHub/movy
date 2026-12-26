@@ -1,3 +1,25 @@
+# movy v0.4.3 - The Old Demos Run Again
+
+A bug fix release. A plain `zig build` makes a Debug build since v0.3.1, and
+those stop at integer overflows that ReleaseFast silently wraps. Several old
+ones were still in the engine and in the demos. No API changes.
+
+- **Surfaces below or right of the screen** no longer stop a Debug build, in any
+  of the render functions.
+- **Typing into a `TextWindow`** no longer does either: highlighting a text
+  shorter than the keyword overflowed.
+- **`simple_game`, `stars`, `win_demo`, `png_loader` and `layered_scene`** work
+  again, and sprites free the names of their animations.
+- **A moving mouse no longer delays the keys.** In v0.4.2, a program that takes a
+  single event per frame could fall behind. Of several mouse movements waiting
+  in a row, only the last is reported now. Keys, clicks, the wheel and movement
+  with a button held are all there.
+
+The full list is in the [CHANGELOG](./CHANGELOG.md). v0.4.2, v0.4.1 and v0.4.0
+follow below.
+
+---
+
 # movy v0.4.2 - No Lost Keys
 
 A bug fix release: `movy.input` no longer loses keys when a frame takes long or
@@ -13,9 +35,6 @@ unchanged.
   at 60 fps: it is the same byte every sequence starts with, and 25 ms of
   silence tell them apart. `get()` itself never waits, and with the kitty
   protocol on, ESC is not delayed.
-
-The full list is in the [CHANGELOG](./CHANGELOG.md). v0.4.1 and v0.4.0 follow
-below.
 
 ---
 
