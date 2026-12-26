@@ -1,5 +1,5 @@
 ![License](https://img.shields.io/badge/License-MIT-85adf2?style=flat)
-![Version](https://img.shields.io/badge/Version-0.4.1-85adf2?style=flat)
+![Version](https://img.shields.io/badge/Version-0.4.2-85adf2?style=flat)
 ![Zig](https://img.shields.io/badge/Zig-0.15.2-orange?style=flat)
 
 <img width="800" height="267" alt="trailer_800_128" src="https://github.com/user-attachments/assets/d0c23084-9d54-40cb-afc2-a4f317839ec0" />

@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.4.2 - No Lost Keys
+
+A bug fix release: `movy.input` no longer loses keys when a frame takes long or keys arrive close together. No API changes. macOS and Linux; the Windows code is unchanged.
+
+### Fixes
+
+- **Keys that pile up during a slow frame all arrive.** `get()` read new bytes over keys it had not handed out yet. New bytes now only go behind the unread ones, and keys and mouse events come out in the order they were sent.
+- **Keys right behind each other stay separate.** HOME followed by PAGE DOWN in one read arrived as a single `.Other`, and so did several letters in some cases. Typed text with a `;` and an `m` in it was taken for a broken mouse report and dropped.
+- **A sequence that arrives in two parts is put back together** instead of being read as something else.
+- **`get()` returns null only when no complete event is left**, so a `while (try movy.input.get())` loop no longer stops early.
+- **`getMouse()` leaves keys for `get()`.** An app that only wants the mouse still has to call `get()` now and then, see its doc comment.
+- **`detectKittyKeyboard()` keeps what was typed right behind the terminal's reply.**
+- **Unknown sequences** (a late device reply, a cursor report) are one `.Other` with the whole sequence, without the rest showing up as typed characters. Numbers out of range in a key or mouse sequence no longer crash a safe build.
+
+### Behavior changes
+
+- **The ESC key arrives slightly later on terminals without the kitty protocol.** There it is the same byte every sequence starts with, so it is handed out by the first `get()` that comes 25 ms or more after it was read: about 2 frames at 60 fps. `get()` itself never waits. With the kitty protocol on, ESC is not delayed.
+
 ## v0.4.1 - DiffOutput on slow terminals
 
 A bug fix release: `DiffOutput` no longer leaves parts of the picture missing when the terminal falls behind. No API changes.

@@ -1,3 +1,24 @@
+# movy v0.4.2 - No Lost Keys
+
+A bug fix release: `movy.input` no longer loses keys when a frame takes long or
+keys arrive close together. No API changes. macOS and Linux; the Windows code is
+unchanged.
+
+- **Keys that pile up during a slow frame all arrive**, in the order they were
+  typed. Before, new input could overwrite keys that were not handed out yet.
+- **Keys right behind each other stay separate.** HOME followed by PAGE DOWN in
+  one read no longer ends up as one unknown key.
+- **A sequence that arrives in two parts is put back together.**
+- **ESC on terminals without the kitty protocol** arrives about 2 frames later
+  at 60 fps: it is the same byte every sequence starts with, and 25 ms of
+  silence tell them apart. `get()` itself never waits, and with the kitty
+  protocol on, ESC is not delayed.
+
+The full list is in the [CHANGELOG](./CHANGELOG.md). v0.4.1 and v0.4.0 follow
+below.
+
+---
+
 # movy v0.4.1 - DiffOutput on slow terminals
 
 A bug fix release: `DiffOutput` no longer leaves parts of the picture missing
