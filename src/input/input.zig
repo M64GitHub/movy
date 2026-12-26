@@ -105,12 +105,14 @@ pub const Key = struct {
 /// base codepoint (e.g. 'a' for Shift+A).
 pub fn enableKittyKeyboard() void {
     _ = std.posix.write(std.posix.STDOUT_FILENO, "\x1b[>11u") catch {};
+    kitty_on = kitty_supported;
 }
 
 /// Pops the kitty keyboard protocol flags pushed by
 /// enableKittyKeyboard.
 pub fn disableKittyKeyboard() void {
     _ = std.posix.write(std.posix.STDOUT_FILENO, "\x1b[<u") catch {};
+    kitty_on = false;
 }
 
 /// Autodetects kitty keyboard protocol support. Must be called in raw
@@ -123,8 +125,9 @@ pub fn disableKittyKeyboard() void {
 /// as the end-of-detection marker - no fixed sleep needed in the common
 /// case (timeout_ms only bounds the wait if DA never arrives).
 ///
-/// All replies are consumed so they never reach get(). Any interleaved
-/// keystrokes are skipped. Returns true if the protocol is supported.
+/// All replies are consumed so they never reach get(). Keystrokes in front
+/// of them are skipped, whatever follows them is kept for get(). Returns
+/// true if the protocol is supported.
 pub fn detectKittyKeyboard(timeout_ms: u32) bool {
     _ = std.posix.write(std.posix.STDOUT_FILENO, "\x1b[?u\x1b[c") catch
         return false;
@@ -146,17 +149,26 @@ pub fn detectKittyKeyboard(timeout_ms: u32) bool {
         if (n <= 0) continue;
         len += @intCast(n);
 
-        if (scanKittyReply(buf[0..len])) |result| return result;
+        if (scanKittyReply(buf[0..len])) |reply| {
+            kitty_supported = reply.supported;
+            _ = queue.push(buf[reply.len..len], nowMs());
+            return reply.supported;
+        }
         if (len >= buf.len - 8) break; // overflow guard (key mashing)
     }
     return false;
 }
 
+const KittyReply = struct {
+    supported: bool,
+    len: usize, // up to and including the DA reply
+};
+
 /// Pure scanner for the detect handshake replies. Returns whether the
 /// kitty flags report appeared once the DA terminator is seen, or null if
 /// DA has not arrived yet (caller should read more). Interleaved
 /// keystrokes and partial sequences are ignored.
-fn scanKittyReply(buf: []const u8) ?bool {
+fn scanKittyReply(buf: []const u8) ?KittyReply {
     var kitty = false;
     var i: usize = 0;
     while (i + 1 < buf.len) {
@@ -166,7 +178,8 @@ fn scanKittyReply(buf: []const u8) ?bool {
             if (j >= buf.len) return null; // incomplete; read more
             const private = i + 2 < buf.len and buf[i + 2] == '?';
             if (private and buf[j] == 'u') kitty = true;
-            if (buf[j] == 'c') return kitty; // DA terminator
+            if (buf[j] == 'c') // DA terminator
+                return .{ .supported = kitty, .len = j + 1 };
             i = j + 1;
         } else {
             i += 1;
@@ -196,22 +209,184 @@ pub const InputEvent = union(enum) {
     mouse: Mouse,
 };
 
-// Global buffer shared by all functions.
-// 64 bytes is not enough - can be overflowed with ultra fast mouse
-// movements. Tested with 512 bytes.
+// Used by the Windows code only; everything else reads through `queue`.
 var input_buffer: [512]u8 = undefined;
+var input_len: usize = 0;
 
 // Holds UTF-8 text synthesized from kitty CSI-u codepoints so that
 // Key.sequence stays a plain character for .Char keys. Valid until
-// the next input call, same contract as input_buffer.
+// the next input call, same contract as the queue's bytes.
 var synth_buffer: [4]u8 = undefined;
 var legacy_ctrl_buf: [1]u8 = undefined; // C0 byte -> its letter
 
-var input_len: usize = 0;
-var input_offset: usize = 0;
+/// How long a bare ESC waits for the rest of a sequence before it counts
+/// as the ESC key. Long enough for a sequence that arrives in two parts,
+/// short enough not to be felt.
+const esc_wait_ms: u64 = 25;
 
-/// Gets the next key or mouse event from the terminal,
-/// returning null if none available.
+/// The same with the kitty protocol on. There the ESC key is `CSI 27 u`,
+/// so a bare ESC is half a sequence and gets far more time. It still ends:
+/// a terminal that drops the protocol while the app runs (a reset, another
+/// screen's keyboard stack) must not leave the user without an ESC key.
+const esc_wait_kitty_ms: u64 = 500;
+
+// Set by detectKittyKeyboard and enable/disableKittyKeyboard.
+var kitty_supported = false;
+var kitty_on = false;
+
+/// Bytes at the front of the queue that belong together.
+const Piece = struct {
+    len: usize,
+    kind: enum {
+        byte, // a key of its own: a character, a control byte, ESC
+        csi, // ESC [ ... final byte: a key or a mouse report
+        ss3, // ESC O x: F1-F4
+        broken, // a CSI sequence cut off by something else; no event
+    },
+};
+
+/// Finds where the first event in bytes ends, or null while the sequence
+/// it starts with is not complete. Later bytes never change the answer for
+/// earlier ones, so it does not matter how the terminal's output was cut
+/// into reads.
+fn split(bytes: []const u8) ?Piece {
+    if (bytes.len == 0) return null;
+    const one: Piece = .{ .len = 1, .kind = .byte };
+    if (bytes[0] != 0x1b) return one;
+    if (bytes.len == 1) return null;
+
+    switch (bytes[1]) {
+        '[' => {
+            for (bytes[2..], 2..) |b, i| switch (b) {
+                0x20...0x3f => {}, // parameters and intermediates
+                0x40...0x7e => return .{ .len = i + 1, .kind = .csi },
+                // Nothing at all behind `ESC [`: that was typed, ESC and
+                // then a bracket (or Alt+[).
+                else => return if (i == 2)
+                    one
+                else
+                    .{ .len = i, .kind = .broken },
+            };
+            return null;
+        },
+        'O' => {
+            if (bytes.len == 2) return null;
+            return switch (bytes[2]) {
+                0x20...0x7e => .{ .len = 3, .kind = .ss3 },
+                else => one,
+            };
+        },
+        else => return one,
+    }
+}
+
+/// The bytes that came from the terminal and are not handed out yet. New
+/// ones only ever go behind the unread ones, and events are taken from the
+/// front in the order they came: a slow frame delays keys, it does not
+/// lose them. Knows neither stdin nor the clock, so it can be tested.
+const Queue = struct {
+    // Larger than what a tty holds back (1024 on macOS, 4096 on Linux), so
+    // that getMouse() has room for the keys it steps over.
+    buf: [4096]u8 = undefined,
+    start: usize = 0,
+    end: usize = 0,
+    /// When the newest bytes came in, in milliseconds.
+    stamp: u64 = 0,
+
+    /// Moves the unread bytes to the front of the buffer and returns the
+    /// free space behind them. Ends the life of the last event's sequence.
+    fn room(self: *Queue) []u8 {
+        const unread = self.buf[self.start..self.end];
+        std.mem.copyForwards(u8, &self.buf, unread);
+        self.start = 0;
+        self.end = unread.len;
+        return self.buf[self.end..];
+    }
+
+    /// Takes over n bytes that were written into room().
+    fn commit(self: *Queue, n: usize, now_ms: u64) void {
+        self.end += n;
+        self.stamp = now_ms;
+    }
+
+    /// Appends bytes and returns how many of them fit.
+    fn push(self: *Queue, bytes: []const u8, now_ms: u64) usize {
+        const free = self.room();
+        const n = @min(free.len, bytes.len);
+        @memcpy(free[0..n], bytes[0..n]);
+        self.commit(n, now_ms);
+        return n;
+    }
+
+    /// The next complete event, or null when there is none.
+    fn next(self: *Queue) ?InputEvent {
+        while (self.start < self.end) {
+            const unread = self.buf[self.start..self.end];
+            const piece = split(unread) orelse {
+                // Fills the whole buffer and still has no end: not a key,
+                // and nothing could ever be read behind it.
+                if (unread.len == self.buf.len) self.start = self.end;
+                return null;
+            };
+            const bytes = unread[0..piece.len];
+            self.start += piece.len;
+
+            switch (piece.kind) {
+                .byte => return .{ .key = parseByte(bytes) },
+                .ss3 => return .{ .key = parseSequence(bytes) },
+                .csi => {
+                    if (bytes[2] != '<')
+                        return .{ .key = parseSequence(bytes) };
+                    if (parseMouse(bytes)) |mouse|
+                        return .{ .mouse = mouse };
+                },
+                .broken => {},
+            }
+        }
+        return null;
+    }
+
+    /// The next complete mouse report. Keys in front of it stay queued.
+    fn nextMouse(self: *Queue) ?Mouse {
+        var at = self.start;
+        while (split(self.buf[at..self.end])) |piece| {
+            const stop = at + piece.len;
+            if (parseMouse(self.buf[at..stop]) != null) {
+                // Bring the report to the front, the keys move behind it.
+                const span = self.buf[self.start..stop];
+                std.mem.rotate(u8, span, at - self.start);
+                self.start += piece.len;
+                return parseMouse(span[0..piece.len]);
+            }
+            at = stop;
+        }
+        return null;
+    }
+
+    /// The ESC key of a terminal without the kitty protocol is a bare
+    /// 0x1b, the same byte every sequence starts with. Only time tells
+    /// them apart: after wait_ms without another byte it was the key. The
+    /// same goes for `ESC [` and `ESC O`, which can be typed. A sequence
+    /// that got any further is no typing and keeps waiting for its end.
+    fn loneEscape(self: *Queue, now_ms: u64, wait_ms: u64) ?Key {
+        const unread = self.buf[self.start..self.end];
+        if (unread.len == 0 or unread.len > 2) return null;
+        if (split(unread) != null) return null;
+        if (now_ms -| self.stamp < wait_ms) return null;
+        self.start += 1;
+        return parseByte(unread[0..1]);
+    }
+};
+
+var queue: Queue = .{};
+
+/// Gets the next key or mouse event from the terminal, in the order they
+/// came, returning null if none is available. Never waits.
+///
+/// Without the kitty protocol, the ESC key cannot be told from the start
+/// of a sequence right away: it arrives with the first call that comes
+/// 25 ms or more after it was read.
+///
 /// The returned sequence is valid only until the next call to this
 /// or related functions.
 pub fn get() !?InputEvent {
@@ -222,97 +397,88 @@ pub fn get() !?InputEvent {
         return null;
     }
 
-    // Try mouse first
-    if (try getMousePosix()) |mouse| return .{ .mouse = mouse };
-    // Then key
-    if (try getKeyPosix()) |key| return .{ .key = key };
+    while (true) {
+        if (queue.next()) |event| return event;
+        if (!try fillQueue()) break;
+    }
+    const wait_ms = if (kitty_on) esc_wait_kitty_ms else esc_wait_ms;
+    if (queue.loneEscape(nowMs(), wait_ms)) |key| return .{ .key = key };
     return null;
 }
 
 /// Gets a mouse event non-blockingly, returning null if no mouse input is
-/// available. The returned sequence is valid only until the next call to
-/// this or related functions.
+/// available. Keys that came before it are kept for get(), so an app that
+/// only wants the mouse still has to call get() now and then: once the
+/// keys fill the buffer, no further mouse event fits in. The returned
+/// sequence is valid only until the next call to this or related functions.
 pub fn getMouse() !?Mouse {
     const builtin = @import("builtin");
-    return switch (builtin.os.tag) {
-        .windows => try getMouseWindows(),
-        else => try getMousePosix(),
-    };
+    if (builtin.os.tag == .windows) return try getMouseWindows();
+
+    while (true) {
+        if (queue.nextMouse()) |mouse| return mouse;
+        if (!try fillQueue()) return null;
+    }
 }
 
-fn getMousePosix() !?Mouse {
+/// Reads what the terminal has sent into the queue, without waiting.
+/// Returns false if there was nothing, or no room for it.
+fn fillQueue() !bool {
     const builtin = @import("builtin");
     if (builtin.os.tag != .linux and builtin.os.tag != .macos) {
         return error.NoTermiosSupport;
     }
+
+    const free = queue.room();
+    if (free.len == 0) return false;
 
     var fds: [1]c.pollfd = .{
         .{ .fd = c.STDIN_FILENO, .events = c.POLLIN, .revents = 0 },
     };
     const ready = c.poll(&fds, 1, 0);
     if (ready < 0) return error.PollFailed;
-    if (ready > 0) {
-        const n = c.read(c.STDIN_FILENO, &input_buffer, input_buffer.len);
-        if (n < 0) return error.ReadFailed;
-        if (n == 0) {
-            if (input_offset < input_len) return null;
-            return null;
-        }
-        input_len = @as(usize, @intCast(n));
-        input_offset = 0;
-    } else if (input_offset >= input_len) {
-        return null;
-    }
+    if (ready == 0) return false;
 
-    const remaining = input_buffer[input_offset..input_len];
-    if (remaining.len < 6 or remaining[0] != 0x1b or remaining[1] != '[' or
-        remaining[2] != '<')
-    {
-        return null;
-    }
+    const n = c.read(c.STDIN_FILENO, free.ptr, free.len);
+    if (n < 0) return error.ReadFailed;
+    if (n == 0) return false;
+    queue.commit(@intCast(n), nowMs());
+    return true;
+}
 
-    var i: usize = 3;
-    while (i < remaining.len and remaining[i] != 'M' and
-        remaining[i] != 'm') : (i += 1)
-    {}
-    if (i >= remaining.len) {
-        if (ready <= 0) {
-            input_offset = input_len;
-        }
-        return null;
-    }
+fn nowMs() u64 {
+    const ts = std.posix.clock_gettime(.MONOTONIC) catch return 0;
+    return @as(u64, @intCast(ts.sec)) * 1000 +
+        @as(u64, @intCast(ts.nsec)) / 1_000_000;
+}
 
-    const sequence = remaining[0 .. i + 1];
-    var button: u8 = 0;
-    var j: usize = 3;
-    while (j < i and sequence[j] != ';') : (j += 1) {
-        button = button * 10 + (sequence[j] - '0');
-    }
-    j += 1; // Skip ;
-    var x: i32 = 0;
-    while (j < i and sequence[j] != ';') : (j += 1) {
-        x = x * 10 + (sequence[j] - '0');
-    }
-    j += 1; // Skip ;
-    var y: i32 = 0;
-    while (j < i) : (j += 1) {
-        y = y * 10 + (sequence[j] - '0');
-    }
-    const is_press = sequence[i] == 'M';
-    const event = switch (button) {
-        0, 1, 2 => if (is_press) MouseEvent.Down else MouseEvent.Up,
-        64 => MouseEvent.WheelUp,
-        65 => MouseEvent.WheelDown,
-        35 => MouseEvent.Move,
-        else => MouseEvent.Move,
-    };
-    input_offset += i + 1;
-    return Mouse{
-        .event = event,
+/// Parses an SGR mouse report, `ESC [ < button ; x ; y M` (or `m`).
+/// Returns null for anything else.
+fn parseMouse(bytes: []const u8) ?Mouse {
+    if (bytes.len < 4 or !std.mem.startsWith(u8, bytes, "\x1b[<"))
+        return null;
+    const final = bytes[bytes.len - 1];
+    if (final != 'M' and final != 'm') return null;
+
+    var fields = std.mem.splitScalar(u8, bytes[3 .. bytes.len - 1], ';');
+    const button = std.fmt.parseInt(u8, fields.next() orelse "", 10) catch
+        return null;
+    const x: i32 = std.fmt.parseInt(u31, fields.next() orelse "", 10) catch
+        return null;
+    const y: i32 = std.fmt.parseInt(u31, fields.next() orelse "", 10) catch
+        return null;
+
+    return .{
+        .event = switch (button) {
+            0, 1, 2 => if (final == 'M') .Down else .Up,
+            64 => .WheelUp,
+            65 => .WheelDown,
+            else => .Move,
+        },
         .x = x - 1,
         .y = y - 1,
         .button = if (button < 3) button else 0,
-        .sequence = sequence,
+        .sequence = bytes,
     };
 }
 
@@ -417,7 +583,9 @@ fn parseKittyKey(bytes: []const u8) ?ParsedKitty {
             };
 
             if (key_type == .Char) {
-                const cp: u21 = @intCast(code);
+                // utf8Encode refuses what is no codepoint
+                const cp = std.math.cast(u21, code) orelse
+                    std.math.maxInt(u21);
                 const n = std.unicode.utf8Encode(
                     cp,
                     &synth_buffer,
@@ -591,345 +759,57 @@ fn parseKittyKey(bytes: []const u8) ?ParsedKitty {
     }
 }
 
-fn getKeyPosix() !?Key {
-    const builtin = @import("builtin");
-    if (builtin.os.tag != .linux and builtin.os.tag != .macos) {
-        return error.NoTermiosSupport;
-    }
-
-    if (input_offset >= input_len) {
-        var fds: [1]c.pollfd = .{
-            .{ .fd = c.STDIN_FILENO, .events = c.POLLIN, .revents = 0 },
-        };
-        const ready = c.poll(&fds, 1, 0);
-        if (ready < 0) return error.PollFailed;
-        if (ready == 0) return null;
-
-        const n = c.read(c.STDIN_FILENO, &input_buffer, input_buffer.len);
-        if (n < 0) return error.ReadFailed;
-        if (n == 0) return null;
-        input_len = @as(usize, @intCast(n));
-        input_offset = 0;
-    }
-
-    const remaining = input_buffer[input_offset..input_len];
-    if (remaining.len == 0) return null;
-
-    // Skip mouse events
-    if (remaining.len >= 3 and remaining[0] == 0x1b and
-        remaining[1] == '[' and remaining[2] == '<')
+/// Parses a key that is one single byte.
+fn parseByte(bytes: []const u8) Key {
+    const b = bytes[0];
+    // C0 control bytes are Ctrl+letter (raw mode disables IXON, so
+    // ^S/^Q arrive too); ^C/^H/^I/^J/^M keep their legacy types
+    if ((b >= 0x01 and b <= 0x02) or (b >= 0x04 and b <= 0x07) or
+        b == 0x0b or b == 0x0c or (b >= 0x0e and b <= 0x1a))
     {
-        var i: usize = 3;
-        while (i < remaining.len and remaining[i] != 'M' and
-            remaining[i] != 'm') : (i += 1)
-        {}
-        input_offset += if (i < remaining.len) i + 1 else input_len;
-        return null;
+        legacy_ctrl_buf[0] = 'a' + b - 1;
+        return .{ .type = .CtrlChar, .sequence = legacy_ctrl_buf[0..1] };
     }
-
-    // Kitty keyboard protocol sequences. Must run before the legacy
-    // parsers: those would strip the event subfield and report a
-    // release as a second key press.
-    if (parseKittyKey(remaining)) |parsed| {
-        input_offset += parsed.consumed;
-        return parsed.key;
-    }
-
-    // F5-F12, Page Up/Down (moved up to catch before fragment check)
-    if (input_len > 1 and remaining.len >= 4) {
-        if (remaining[0] == 0x1b and remaining[1] == '[') {
-            var i: usize = 2;
-            while (i < remaining.len and remaining[i] != '~') : (i += 1) {}
-            if (i < remaining.len and remaining[i] == '~') {
-                var num: u32 = 0;
-                for (remaining[2..i]) |digit| {
-                    if (digit >= '0' and digit <= '9') {
-                        num = num * 10 + (digit - '0');
-                    } else {
-                        break;
-                    }
-                }
-                const seq_len = i + 1;
-                const sequence = remaining[0..seq_len];
-                input_offset += seq_len;
-                return Key{
-                    .type = switch (num) {
-                        2 => .Insert,
-                        3 => .Delete,
-                        5 => .PageUp,
-                        6 => .PageDown,
-                        11 => .F1, // xterm legacy F1-F4 (13 = kitty F3)
-                        12 => .F2,
-                        13 => .F3,
-                        14 => .F4,
-                        15 => .F5,
-                        17 => .F6,
-                        18 => .F7,
-                        19 => .F8,
-                        20 => .F9,
-                        21 => .F10,
-                        23 => .F11,
-                        24 => .F12,
-                        else => .Other,
-                    },
-                    .sequence = sequence,
-                };
-            }
-        }
-    }
-
-    // Skip suspicious mouse-like fragments if they're not handled
-    if (remaining.len >= 5) {
-        // Look for ';' and final M or m (but NOT if it begins with [1;
-        // for Ctrl-Arrow)
-        var has_semicolon = false;
-        var ends_with_m = false;
-
-        for (remaining) |byte| {
-            if (byte == ';') has_semicolon = true;
-            if (byte == 'M' or byte == 'm') ends_with_m = true;
-        }
-
-        const maybe_bad_mouse_fragment =
-            has_semicolon and ends_with_m and !(remaining.len >= 4 and
-                remaining[0] == 0x1b and remaining[1] == '[' and
-                remaining[2] == '1' and remaining[3] == ';');
-
-        if (maybe_bad_mouse_fragment) {
-            input_offset = input_len;
-            return null;
-        }
-    }
-
-    // [[57361;5u^[[57361;2u
-    if (remaining.len >= 10 and remaining[0] == 0x1b and
-        remaining[1] == '[' and
-        remaining[2] == '5' and
-        remaining[3] == '7' and
-        remaining[4] == '3' and
-        remaining[5] == '6' and
-        // remaining[6] == '1' or '2'
-        remaining[7] == ';' and
-        // remaining[8] == '2' or '5'
-        remaining[9] == 'u')
-    {
-        const sequence = remaining[0..10];
-        input_offset += 10;
-        if (sequence[8] == '2')
-            return Key{
-                .type = switch (sequence[6]) {
-                    '1' => .ShiftPrintScreen,
-                    '2' => .ShiftPause,
-                    else => .Other,
-                },
-                .sequence = sequence,
-            };
-        if (sequence[8] == '5')
-            return Key{
-                .type = switch (sequence[6]) {
-                    '1' => .CtrlPrintScreen,
-                    '2' => .CtrlPause,
-                    else => .Other,
-                },
-                .sequence = sequence,
-            };
-    }
-
-    // [57361u, [57362u
-    if (remaining.len >= 8 and remaining[0] == 0x1b and
-        remaining[1] == '[' and
-        remaining[2] == '5' and
-        remaining[3] == '7' and
-        remaining[4] == '3' and
-        remaining[5] == '6' and
-        remaining[7] == 'u')
-    {
-        const sequence = remaining[0..7];
-        input_offset += 8;
-        return Key{
-            .type = switch (sequence[6]) {
-                '1' => .PrintScreen,
-                '2' => .Pause,
-                else => .Other,
-            },
-            .sequence = sequence,
-        };
-    }
-
-    // Single-byte key
-    if (remaining.len == 1 or (remaining.len >= 2 and remaining[1] != '[' and
-        remaining[1] != 'O'))
-    {
-        const sequence = remaining[0..1];
-        input_offset += 1;
-        const b = sequence[0];
-        // C0 control bytes are Ctrl+letter (raw mode disables IXON, so
-        // ^S/^Q arrive too); ^C/^H/^I/^J/^M keep their legacy types
-        if ((b >= 0x01 and b <= 0x02) or (b >= 0x04 and b <= 0x07) or
-            b == 0x0b or b == 0x0c or (b >= 0x0e and b <= 0x1a))
-        {
-            legacy_ctrl_buf[0] = 'a' + b - 1;
-            return Key{ .type = .CtrlChar, .sequence = legacy_ctrl_buf[0..1] };
-        }
-        return Key{
-            .type = switch (b) {
-                0x03 => .CtrlC,
-                0x1b => .Escape,
-                0x0d, 0x0a => .Enter,
-                0x08, 0x7f => .Backspace,
-                0x09 => .Tab,
-                else => .Char,
-            },
-            .sequence = sequence,
-        };
-    }
-
-    // Arrow keys, Home/End, Ctrl+Arrow
-    if (remaining[0] == 0x1b and remaining[1] == '[') {
-        if (remaining.len >= 3 and remaining[0] == 0x1b and
-            remaining[1] == '[' and remaining[2] == '<')
-        {
-            // this is likely a mouse report
-            return null;
-        }
-
-        if (remaining.len >= 6 and
-            remaining[0] == '\x1b' and
-            remaining[1] == '[' and
-            remaining[2] == '1' and
-            remaining[3] == ';' and
-            remaining[4] == '5')
-        {
-            const seq_char = remaining[5];
-            const sequence = remaining[0..6];
-            input_offset += 6;
-            return Key{
-                .type = switch (seq_char) {
-                    'A' => .CtrlUp,
-                    'B' => .CtrlDown,
-                    'C' => .CtrlRight,
-                    'D' => .CtrlLeft,
-                    'H' => .CtrlHome,
-                    'F' => .CtrlEnd,
-                    else => .Other,
-                },
-                .sequence = sequence,
-            };
-        }
-        if (remaining.len >= 6 and
-            remaining[0] == '\x1b' and
-            remaining[1] == '[' and
-            remaining[2] == '1' and
-            remaining[3] == ';' and
-            remaining[4] == '2')
-        {
-            const seq_char = remaining[5];
-            const sequence = remaining[0..6];
-            input_offset += 6;
-            return Key{
-                .type = switch (seq_char) {
-                    'A' => .ShiftUp,
-                    'B' => .ShiftDown,
-                    'C' => .ShiftRight,
-                    'D' => .ShiftLeft,
-                    'H' => .ShiftHome,
-                    'F' => .ShiftEnd,
-                    else => .Other,
-                },
-                .sequence = sequence,
-            };
-        }
-
-        // ... and ALT (mods 3 = 1 + alt), which has no KeyType of its
-        // own: the arrow stays itself and carries the flag, so a
-        // consumer that does not care about alt keeps working.
-        if (remaining.len >= 6 and
-            remaining[0] == '\x1b' and
-            remaining[1] == '[' and
-            remaining[2] == '1' and
-            remaining[3] == ';' and
-            remaining[4] == '3')
-        {
-            const seq_char = remaining[5];
-            const sequence = remaining[0..6];
-            input_offset += 6;
-            return Key{
-                .type = switch (seq_char) {
-                    'A' => .Up,
-                    'B' => .Down,
-                    'C' => .Right,
-                    'D' => .Left,
-                    'H' => .Home,
-                    'F' => .End,
-                    else => .Other,
-                },
-                .sequence = sequence,
-                .alt = true,
-            };
-        }
-
-        // Fallback: 3-byte sequences like arrows, Home, End (P/Q/S =
-        // kitty's parameterless F1/F2/F4 CSI forms)
-        if (remaining.len >= 3) {
-            const seq = remaining[0..3];
-            input_offset += 3;
-            return Key{
-                .type = switch (seq[2]) {
-                    'A' => .Up,
-                    'B' => .Down,
-                    'C' => .Right,
-                    'D' => .Left,
-                    'H' => .Home,
-                    'F' => .End,
-                    'Z' => .ShiftTab,
-                    'P' => .F1,
-                    'Q' => .F2,
-                    'S' => .F4,
-                    else => .Other,
-                },
-                .sequence = seq,
-            };
-        }
-    }
-
-    // F1-F4
-    if (remaining[0] == 0x1b and remaining[1] == 'O' and remaining.len >= 3) {
-        const sequence = remaining[0..3];
-        input_offset += 3;
-        return Key{
-            .type = switch (sequence[2]) {
-                'P' => .F1,
-                'Q' => .F2,
-                'R' => .F3,
-                'S' => .F4,
-                else => .Other,
-            },
-            .sequence = sequence,
-        };
-    }
-
-    // Unrecognized, take printable letters
-    var seq_len: usize = 0;
-    for (remaining, 0..) |byte, i| {
-        if (byte == 0x1b or byte == '[' or byte == '<' or byte == ';' or
-            byte == 'M' or byte == 'm') break;
-        if ((byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z')) {
-            seq_len = i + 1;
-        } else {
-            break;
-        }
-    }
-    if (seq_len == 0) {
-        input_offset += 1; // Skip one byte
-        return null;
-    }
-
-    const sequence = remaining[0..seq_len];
-    input_offset += seq_len;
-    return Key{
-        .type = if (seq_len == 1) .Char else .Other,
-        .sequence = sequence,
+    return .{
+        .type = switch (b) {
+            0x03 => .CtrlC,
+            0x1b => .Escape,
+            0x0d, 0x0a => .Enter,
+            0x08, 0x7f => .Backspace,
+            0x09 => .Tab,
+            else => .Char,
+        },
+        .sequence = bytes,
     };
+}
+
+/// Parses a key that is one complete escape sequence. What movy does not
+/// know (device replies, focus reports) is a single .Other.
+fn parseSequence(bytes: []const u8) Key {
+    // Everything with parameters, in the kitty and the xterm spelling
+    if (parseKittyKey(bytes)) |parsed| return parsed.key;
+
+    if (bytes.len != 3) return .{ .type = .Other, .sequence = bytes };
+    const key_type: KeyType = if (bytes[1] == 'O') switch (bytes[2]) {
+        'P' => .F1,
+        'Q' => .F2,
+        'R' => .F3,
+        'S' => .F4,
+        else => .Other,
+    } else switch (bytes[2]) {
+        'A' => .Up,
+        'B' => .Down,
+        'C' => .Right,
+        'D' => .Left,
+        'H' => .Home,
+        'F' => .End,
+        'Z' => .ShiftTab,
+        'P' => .F1, // P/Q/S: kitty's F1/F2/F4 without parameters
+        'Q' => .F2,
+        'S' => .F4,
+        else => .Other,
+    };
+    return .{ .type = key_type, .sequence = bytes };
 }
 
 fn getKeyWindows() !?Key {
@@ -1315,27 +1195,379 @@ test "legacy sequences fall through to the legacy parser" {
 test "detect handshake scanner classifies replies" {
     // kitty terminal: flags report (CSI ? <flags> u) THEN DA
     try testing.expectEqual(
-        @as(?bool, true),
+        @as(?KittyReply, .{ .supported = true, .len = 13 }),
         scanKittyReply("\x1b[?60u\x1b[?62;c"),
     );
     // legacy terminal: DA only
     try testing.expectEqual(
-        @as(?bool, false),
+        @as(?KittyReply, .{ .supported = false, .len = 10 }),
         scanKittyReply("\x1b[?62;1;6c"),
     );
     // DA not arrived yet -> keep reading
     try testing.expectEqual(
-        @as(?bool, null),
+        @as(?KittyReply, null),
         scanKittyReply("\x1b[?60u"),
     );
-    // interleaved keystroke before the replies is ignored
+    // interleaved keystroke before the replies is ignored, one behind
+    // them is not part of the reply
     try testing.expectEqual(
-        @as(?bool, true),
-        scanKittyReply("a\x1b[?1u\x1b[c"),
+        @as(?KittyReply, .{ .supported = true, .len = 9 }),
+        scanKittyReply("a\x1b[?1u\x1b[c\x1b[B"),
     );
     // partial trailing CSI -> incomplete
     try testing.expectEqual(
-        @as(?bool, null),
+        @as(?KittyReply, null),
         scanKittyReply("\x1b[?1u\x1b[?62"),
+    );
+}
+
+// -- Queue: bytes in, events out
+
+/// One thing a terminal can send, and the event it stands for.
+const Sample = struct { bytes: []const u8, event: []const u8 };
+
+const samples = [_]Sample{
+    .{ .bytes = "\x1b[A", .event = "Up" },
+    .{ .bytes = "\x1b[B", .event = "Down" },
+    .{ .bytes = "\x1b[C", .event = "Right" },
+    .{ .bytes = "\x1b[D", .event = "Left" },
+    .{ .bytes = "\x1b[H", .event = "Home" },
+    .{ .bytes = "\x1b[F", .event = "End" },
+    .{ .bytes = "\x1b[Z", .event = "ShiftTab" },
+    .{ .bytes = "\x1b[1;5C", .event = "CtrlRight+ctrl" },
+    .{ .bytes = "\x1b[1;2A", .event = "ShiftUp+shift" },
+    .{ .bytes = "\x1b[1;3B", .event = "Down+alt" },
+    .{ .bytes = "\x1b[1;1:3B", .event = "Down:Release" },
+    .{ .bytes = "\x1b[2~", .event = "Insert" },
+    .{ .bytes = "\x1b[3~", .event = "Delete" },
+    .{ .bytes = "\x1b[5~", .event = "PageUp" },
+    .{ .bytes = "\x1b[6~", .event = "PageDown" },
+    .{ .bytes = "\x1bOP", .event = "F1" },
+    .{ .bytes = "\x1bOQ", .event = "F2" },
+    .{ .bytes = "\x1bOR", .event = "F3" },
+    .{ .bytes = "\x1bOS", .event = "F4" },
+    .{ .bytes = "\x1b[15~", .event = "F5" },
+    .{ .bytes = "\x1b[24~", .event = "F12" },
+    .{ .bytes = "\x1b[20;3~", .event = "F9+alt" },
+    .{ .bytes = "\x1b[P", .event = "F1" },
+    .{ .bytes = "\x1b[97u", .event = "Char'a'" },
+    .{ .bytes = "\x1b[97;1:3u", .event = "Char'a':Release" },
+    .{ .bytes = "\x1b[115;5u", .event = "CtrlChar's'" },
+    .{ .bytes = "\x1b[27u", .event = "Escape" },
+    .{ .bytes = "\x1b[27;1:3u", .event = "Escape:Release" },
+    .{ .bytes = "\x1b[<35;10;20M", .event = "mouse Move 9,19" },
+    .{ .bytes = "\x1b[<0;1;1M", .event = "mouse Down 0,0" },
+    .{ .bytes = "\x1b[<0;1;1m", .event = "mouse Up 0,0" },
+    .{ .bytes = "\x1b[?62;4c", .event = "Other" }, // a late DA reply
+    .{ .bytes = "\x1b[I", .event = "Other" }, // focus report
+    .{ .bytes = "a", .event = "Char'a'" },
+    .{ .bytes = "O", .event = "Char'O'" },
+    .{ .bytes = "[", .event = "Char'['" },
+    .{ .bytes = "~", .event = "Char'~'" },
+    .{ .bytes = ";", .event = "Char';'" },
+    .{ .bytes = "m", .event = "Char'm'" },
+    .{ .bytes = "M", .event = "Char'M'" },
+    .{ .bytes = "1", .event = "Char'1'" },
+    .{ .bytes = "\r", .event = "Enter" },
+    .{ .bytes = "\t", .event = "Tab" },
+    .{ .bytes = "\x7f", .event = "Backspace" },
+    .{ .bytes = "\x03", .event = "CtrlC" },
+    .{ .bytes = "\x13", .event = "CtrlChar's'" },
+};
+
+/// Writes down events as text, one word each, so that a failing test shows
+/// what came out.
+const Log = struct {
+    text: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *Log) void {
+        self.text.deinit(testing.allocator);
+    }
+
+    fn word(self: *Log, comptime fmt: []const u8, args: anytype) !void {
+        if (self.text.items.len > 0)
+            try self.text.appendSlice(testing.allocator, " | ");
+        try self.text.print(testing.allocator, fmt, args);
+    }
+
+    fn event(self: *Log, ev: InputEvent) !void {
+        switch (ev) {
+            .mouse => |m| try self.word(
+                "mouse {s} {d},{d}",
+                .{ @tagName(m.event), m.x, m.y },
+            ),
+            .key => |k| {
+                try self.word("{s}", .{@tagName(k.type)});
+                const gpa = testing.allocator;
+                switch (k.type) {
+                    .Char, .CtrlChar, .AltChar => try self.text.print(
+                        gpa,
+                        "'{s}'",
+                        .{k.sequence},
+                    ),
+                    else => {},
+                }
+                if (k.shift) try self.text.appendSlice(gpa, "+shift");
+                if (k.alt) try self.text.appendSlice(gpa, "+alt");
+                if (k.ctrl) try self.text.appendSlice(gpa, "+ctrl");
+                if (k.event != .Press)
+                    try self.text.print(gpa, ":{s}", .{@tagName(k.event)});
+            },
+        }
+    }
+
+    fn drain(self: *Log, q: *Queue) !void {
+        while (q.next()) |ev| try self.event(ev);
+    }
+};
+
+/// Sends each part as a read of its own, with every complete event taken
+/// out in between, and compares what came out.
+fn expectEvents(expected: []const u8, parts: []const []const u8) !void {
+    var q: Queue = .{};
+    var log: Log = .{};
+    defer log.deinit();
+    for (parts) |part| {
+        try testing.expectEqual(part.len, q.push(part, 0));
+        try log.drain(&q);
+    }
+    try testing.expectEqualStrings(expected, log.text.items);
+    try testing.expectEqual(q.start, q.end);
+}
+
+test "queue: keys that arrive behind unread ones do not replace them" {
+    // DUET, one slow frame: a key with two DOWNs behind it in one read,
+    // a third DOWN while the app is busy with the first
+    var q: Queue = .{};
+    var log: Log = .{};
+    defer log.deinit();
+
+    _ = q.push("\x1b[97u\x1b[B\x1b[B", 0);
+    try log.event(q.next().?);
+    _ = q.push("\x1b[B", 10);
+    try log.drain(&q);
+    try testing.expectEqualStrings(
+        "Char'a' | Down | Down | Down",
+        log.text.items,
+    );
+}
+
+test "queue: a parameterless key keeps apart from a ~ key behind it" {
+    try expectEvents("Home | PageDown", &.{"\x1b[H\x1b[6~"});
+    try expectEvents("Up | Delete | End", &.{"\x1b[A\x1b[3~\x1b[F"});
+}
+
+test "queue: typed text is never taken for a mouse fragment" {
+    try expectEvents(
+        "Char'a' | Char';' | Char'1' | Char'm' | Char'M' | Down",
+        &.{"a;1mM\x1b[B"},
+    );
+    try expectEvents("Char'a' | F1", &.{"a\x1bOP"});
+    try expectEvents("Char'a' | Char'O' | Char'k'", &.{"aOk"});
+}
+
+test "queue: every pair of keys, in one read and cut at every position" {
+    var expected: Log = .{};
+    defer expected.deinit();
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(testing.allocator);
+
+    for (samples) |a| for (samples) |b| {
+        expected.text.clearRetainingCapacity();
+        try expected.word("{s}", .{a.event});
+        try expected.word("{s}", .{b.event});
+        joined.clearRetainingCapacity();
+        try joined.appendSlice(testing.allocator, a.bytes);
+        try joined.appendSlice(testing.allocator, b.bytes);
+
+        const all = joined.items;
+        for (0..all.len) |cut| try expectEvents(
+            expected.text.items,
+            &.{ all[0..cut], all[cut..] },
+        );
+    };
+}
+
+test "queue: a mouse report between any two keys" {
+    var expected: Log = .{};
+    defer expected.deinit();
+
+    for (samples) |a| for (samples) |b| {
+        expected.text.clearRetainingCapacity();
+        try expected.word("{s}", .{a.event});
+        try expected.word("mouse WheelUp 4,6", .{});
+        try expected.word("{s}", .{b.event});
+
+        var q: Queue = .{};
+        var log: Log = .{};
+        defer log.deinit();
+        _ = q.push(a.bytes, 0);
+        _ = q.push("\x1b[<64;5;7M", 0);
+        _ = q.push(b.bytes, 0);
+        try log.drain(&q);
+        try testing.expectEqualStrings(expected.text.items, log.text.items);
+    };
+}
+
+test "queue: one long stream, cut at every position" {
+    var stream: std.ArrayList(u8) = .empty;
+    defer stream.deinit(testing.allocator);
+    var expected: Log = .{};
+    defer expected.deinit();
+    for (samples) |s| {
+        try stream.appendSlice(testing.allocator, s.bytes);
+        try expected.word("{s}", .{s.event});
+    }
+
+    const all = stream.items;
+    for (0..all.len) |cut|
+        try expectEvents(expected.text.items, &.{ all[0..cut], all[cut..] });
+
+    // and one byte per read
+    var q: Queue = .{};
+    var log: Log = .{};
+    defer log.deinit();
+    for (all) |b| {
+        _ = q.push(&.{b}, 0);
+        try log.drain(&q);
+    }
+    try testing.expectEqualStrings(expected.text.items, log.text.items);
+}
+
+test "queue: noise is cut the same way at every position, and used up" {
+    var prng = std.Random.DefaultPrng.init(64);
+    const random = prng.random();
+    const alphabet = "\x1b\x1b\x1b[[[OO<;:?0159ABMmu~$ \r\x7f\x00\xc3\xff";
+
+    for (0..300) |_| {
+        var noise: [40]u8 = undefined;
+        for (&noise) |*b|
+            b.* = alphabet[random.uintLessThan(usize, alphabet.len)];
+
+        var whole: Log = .{};
+        defer whole.deinit();
+        var q: Queue = .{};
+        _ = q.push(&noise, 0);
+        try whole.drain(&q);
+        const left = q.end - q.start;
+
+        for (0..noise.len) |cut| {
+            var log: Log = .{};
+            defer log.deinit();
+            var p: Queue = .{};
+            _ = p.push(noise[0..cut], 0);
+            try log.drain(&p);
+            _ = p.push(noise[cut..], 0);
+            try log.drain(&p);
+            try testing.expectEqualStrings(whole.text.items, log.text.items);
+            try testing.expectEqual(left, p.end - p.start);
+        }
+    }
+}
+
+test "queue: a lone ESC arrives once nothing follows it" {
+    var q: Queue = .{};
+    _ = q.push("\x1b", 100);
+    try testing.expectEqual(@as(?InputEvent, null), q.next());
+    try testing.expectEqual(@as(?Key, null), q.loneEscape(124, 25));
+    try testing.expectEqual(KeyType.Escape, q.loneEscape(125, 25).?.type);
+    try testing.expectEqual(@as(?Key, null), q.loneEscape(999, 25));
+
+    // the rest came in time: one key, and no ESC
+    _ = q.push("\x1b", 200);
+    try testing.expectEqual(@as(?InputEvent, null), q.next());
+    _ = q.push("[B", 210);
+    try testing.expectEqual(KeyType.Down, q.next().?.key.type);
+    try testing.expectEqual(@as(?Key, null), q.loneEscape(999, 25));
+
+    // any other key behind it settles the matter at once
+    try expectEvents("Escape | Char'a'", &.{ "\x1b", "a" });
+    try expectEvents("Escape | Down", &.{"\x1b\x1b[B"});
+}
+
+test "queue: ESC and a typed bracket do not swallow the next key" {
+    var q: Queue = .{};
+    _ = q.push("\x1b[", 0);
+    try testing.expectEqual(@as(?InputEvent, null), q.next());
+    try testing.expectEqual(KeyType.Escape, q.loneEscape(25, 25).?.type);
+    try testing.expectEqualStrings("[", q.next().?.key.sequence);
+
+    try expectEvents("Escape | Char'[' | Down", &.{"\x1b[\x1b[B"});
+    try expectEvents("Escape | Char'O' | Enter", &.{"\x1bO\r"});
+}
+
+test "queue: an unfinished sequence waits, and breaks without a trace" {
+    var q: Queue = .{};
+    _ = q.push("\x1b[1;5", 0);
+    try testing.expectEqual(@as(?InputEvent, null), q.next());
+    try testing.expectEqual(@as(?Key, null), q.loneEscape(9999, 25));
+    _ = q.push("C", 9999);
+    try testing.expectEqual(KeyType.CtrlRight, q.next().?.key.type);
+
+    // the end never came: the keys behind it are not touched
+    try expectEvents("Down | Char'a'", &.{"\x1b[<35;10\x1b[Ba"});
+}
+
+test "queue: a full buffer loses nothing" {
+    var q: Queue = .{};
+    const key = "\x1b[1;5C"; // 6 bytes: does not divide the buffer size
+    const total = q.buf.len * 3 / key.len;
+
+    var sent: usize = 0; // bytes
+    var got: usize = 0;
+    while (got < total) {
+        // as much as fits, then only a few keys are taken out
+        while (sent < total * key.len) {
+            const at = sent % key.len;
+            const n = q.push(key[at..], 0);
+            sent += n;
+            if (n < key.len - at) break;
+        }
+        for (0..7) |_| {
+            const ev = q.next() orelse break;
+            try testing.expectEqual(KeyType.CtrlRight, ev.key.type);
+            got += 1;
+        }
+    }
+    try testing.expectEqual(total, got);
+    try testing.expectEqual(@as(?InputEvent, null), q.next());
+}
+
+test "queue: a sequence without an end does not block the queue" {
+    var q: Queue = .{};
+    _ = q.push("\x1b[", 0);
+    while (q.push("1", 0) == 1) {}
+    try testing.expectEqual(@as(?InputEvent, null), q.next());
+    try testing.expectEqual(@as(usize, 3), q.push("\x1b[B", 0));
+    try testing.expectEqual(KeyType.Down, q.next().?.key.type);
+}
+
+test "queue: nextMouse leaves the keys, in order" {
+    var q: Queue = .{};
+    _ = q.push("a\x1b[<0;3;4M\x1b[B\x1b[<0;3;4mb\x1b[6", 0);
+
+    const down = q.nextMouse().?;
+    try testing.expectEqual(MouseEvent.Down, down.event);
+    try testing.expectEqual(@as(i32, 2), down.x);
+    try testing.expectEqual(@as(i32, 3), down.y);
+    try testing.expectEqualStrings("\x1b[<0;3;4M", down.sequence);
+    try testing.expectEqual(MouseEvent.Up, q.nextMouse().?.event);
+    try testing.expectEqual(@as(?Mouse, null), q.nextMouse());
+
+    _ = q.push("~", 0);
+    var log: Log = .{};
+    defer log.deinit();
+    try log.drain(&q);
+    try testing.expectEqualStrings(
+        "Char'a' | Down | Char'b' | PageDown",
+        log.text.items,
+    );
+}
+
+test "queue: numbers out of range are no event and no crash" {
+    try expectEvents(
+        "Down | Other | Other",
+        &.{"\x1b[<999;1;1M\x1b[<0;99999999999;1M\x1b[<;;M\x1b[B" ++
+            "\x1b[4294967295u\x1b[99999999999u"},
     );
 }
