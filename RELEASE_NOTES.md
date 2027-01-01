@@ -1,3 +1,39 @@
+# movy v0.5.0 - More Mouse
+
+The mouse reports of `movy.input` now carry everything the terminal sends.
+Existing programs compile unchanged: the new fields of `Mouse` have defaults,
+and `MouseEvent` has no new values. macOS and Linux; the Windows code is
+unchanged.
+
+- **Modifier keys:** `shift`, `alt` and `ctrl`. A click or a wheel step with one
+  of them held used to arrive as a plain movement, so CTRL + click was lost.
+- **Dragging:** `drag` is true for movement with a button held, and `button` says
+  which one.
+- **The wheel sideways:** `wheel_x` is -1 for left and 1 for right.
+
+```zig
+while (try movy.input.get()) |event| switch (event) {
+    .mouse => |m| {
+        if (m.wheel_x != 0) {
+            scrollSideways(m.wheel_x);
+        } else if (m.drag) {
+            drawTo(m.x, m.y, m.button);
+        } else if (m.event == .Down and m.ctrl) {
+            addToSelection(m.x, m.y);
+        }
+    },
+    .key => |key| handleKey(key),
+};
+```
+
+Many terminals keep SHIFT with a button for selecting text, kitty and xterm among
+them, so better not build a function on SHIFT + click alone.
+
+The full list is in the [CHANGELOG](./CHANGELOG.md). v0.4.3, v0.4.2, v0.4.1 and
+v0.4.0 follow below.
+
+---
+
 # movy v0.4.3 - The Old Demos Run Again
 
 A bug fix release. A plain `zig build` makes a Debug build since v0.3.1, and
@@ -14,9 +50,6 @@ ones were still in the engine and in the demos. No API changes.
   single event per frame could fall behind. Of several mouse movements waiting
   in a row, only the last is reported now. Keys, clicks, the wheel and movement
   with a button held are all there.
-
-The full list is in the [CHANGELOG](./CHANGELOG.md). v0.4.2, v0.4.1 and v0.4.0
-follow below.
 
 ---
 

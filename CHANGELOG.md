@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.5.0 - More Mouse
+
+The mouse reports of `movy.input` now carry everything the terminal sends: modifier keys, the button held during a drag, and the wheel sideways. The new fields of `Mouse` have defaults and `MouseEvent` has no new values, so existing programs compile unchanged. macOS and Linux; the Windows code is unchanged and never sets the new fields.
+
+### New in `movy.input.Mouse`
+
+- **`shift`, `alt`, `ctrl`** - the keys held with the mouse. Many terminals keep SHIFT with a button for selecting text, kitty and xterm among them, so better not build a function on SHIFT + click alone.
+- **`drag`** - true for a `.Move` with a button held; `button` says which one.
+- **`wheel_x`** - the wheel sideways: -1 left, 1 right. Its event is `.Move`, as before, so look at `wheel_x` before treating a `.Move` as movement.
+
+### Fixes
+
+- **A click, a release or a wheel step with a modifier held** is no longer reported as a `.Move`. Until now, CTRL + click was lost.
+- **Of several mouse movements waiting in a row, only the last is reported, now also with a modifier held.** Movement with a button held, clicks and every wheel step, sideways too, are all still reported.
+- **`Manager.handleInputEvent()`** passes the whole mouse event on to the active window, including the new fields.
+- **`blender_demo`** no longer leaks the names of its sprites.
+
+### Behavior changes
+
+- **`button` of a `.Move` is 1 or 2 while dragging with the middle or right button.** It was always 0.
+
 ## v0.4.3 - The Old Demos Run Again
 
 A bug fix release. Since v0.3.1 a plain `zig build` makes a Debug build, and Debug builds stop at integer overflows that ReleaseFast silently wraps. Several old ones were still in the engine and in the demos. No API changes.
