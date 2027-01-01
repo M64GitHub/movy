@@ -24,6 +24,12 @@
 > zig build run-claude-mouse-demo
 > ```
 
+
+
+https://github.com/user-attachments/assets/f7cdf3c4-24e6-47a4-abc9-bce556af9685
+
+
+
 ## Overview
 
 **movy** began with a simple vision - to bring real rendering power to the terminal - treating text mode as a programmable graphics environment rather than plain text output.
