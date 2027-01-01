@@ -152,6 +152,26 @@ pub fn build(b: *std.Build) void {
         ).dependOn(&run_fg.step);
     }
 
+    // -- claude-mouse-demo: tests every mouse report (Frame + GlyphLayer)
+    {
+        const cm_mod = b.addModule("demo_claude_mouse", .{
+            .root_source_file = b.path("demos/claude-mouse-demo/main.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        cm_mod.addImport("movy", movy_mod);
+        const cm_exe = b.addExecutable(.{ .name = "claude-mouse-demo", .root_module = cm_mod });
+        cm_exe.linkLibC();
+        b.installArtifact(cm_exe);
+        const run_cm = b.addRunArtifact(cm_exe);
+        run_cm.step.dependOn(b.getInstallStep());
+        if (b.args) |args| run_cm.addArgs(args);
+        b.step(
+            "run-claude-mouse-demo",
+            "Run claude-mouse-demo (try out and test your mouse; ESC/q quits)",
+        ).dependOn(&run_cm.step);
+    }
+
     // -- logo-morph: the looping neon banner animation from the README, a
     //    multi-file example of the Frame neon-render path. Like frame-game it
     //    lives in a subdir with sibling modules, so it gets its own entry.

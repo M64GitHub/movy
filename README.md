@@ -16,6 +16,14 @@
 > zig build run-glyph-reel
 > ```
 
+> [!NOTE]
+> **New: please try the [Claude Mouse Demo](./demos/claude-mouse-demo/)!** Claude follows
+> your mouse as a glowing spark and invites you to click, draw and scroll. A board of lamps
+> shows which mouse events your terminal really delivers, with and without SHIFT, ALT and CTRL.
+> ```sh
+> zig build run-claude-mouse-demo
+> ```
+
 ## Overview
 
 **movy** began with a simple vision - to bring real rendering power to the terminal - treating text mode as a programmable graphics environment rather than plain text output.
@@ -39,6 +47,10 @@ The result is a **modular visual engine** - expressive, composable, and built fo
 ![mouse_demo](https://github.com/user-attachments/assets/d9852663-fe6d-4119-8c15-90501a3622c1)
 (alien mouse move demo)
 
+
+![claude-mouse-demo](./demos/claude-mouse-demo/screenshot.png)
+
+(Claude Mouse Demo - made by Claude: a toy to play with and a test for every mouse event, built on **Frame** and **GlyphLayer** - run it with `zig build run-claude-mouse-demo`, read it in [demos/claude-mouse-demo](./demos/claude-mouse-demo/))
 
 ![screenshot](https://github.com/user-attachments/assets/c5e4885b-2f31-49d7-aa35-bdc4dff5eefe)
 (dev snapshot of a game)
@@ -189,7 +201,7 @@ zig build test
 
 - **[Guides](./doc/README.md)** - Documentation on core concepts like RenderSurface and RenderEngine, written for developers new to movy
 - **[Examples](./examples/)** - Code examples demonstrating specific features (alpha blending, PNG loading, sprite animations, rotation / scaling, ...)
-- **[Demos](./demos/README.md)** - Programs showcasing visual effects, animations, and interaction
+- **[Demos](./demos/)** - Programs showcasing visual effects, animations, and interaction
 - **[Tools](./tools/)** - `ansi2html.py` renders movy's terminal output to HTML / PNG for headless visual checks; `makevideo.sh` turns a `VideoExport` frame dump (+ audio) into an mp4; `bakefont.py` bakes fonts for VideoExport
 - **[Release Notes](./RELEASE_NOTES.md)** - What's new in the latest release (see [CHANGELOG.md](./CHANGELOG.md) for the full history)
 
@@ -221,8 +233,11 @@ The sections are being updated frequently.
 It all started in December 2023 with [libtsprites](https://github.com/M64GitHub/libtsprites), my C++ library for
 truecolor terminal sprites, effects and animations.
 
-I have been designing and writing movy, in Zig, since May 2025. Since v0.4.0, I also use
-[Claude Code](https://claude.com/claude-code) for some of the work, such as bug fixes, tests and tools.
+I have been designing and writing movy, in Zig, since May 2025.
+
+Since v0.4.0, [Claude](https://claude.com/claude-code) has been invited to help on this repo. It helps
+implementing new features, fixing bugs, and writing tests and tools - and it made its own
+[mouse demo](./demos/claude-mouse-demo/), where you can meet it.
 
 ## Contributing
 
