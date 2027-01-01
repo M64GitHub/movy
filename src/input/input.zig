@@ -193,15 +193,29 @@ pub const MouseEvent = enum {
     Up, // Button release
     WheelUp, // Wheel scroll up
     WheelDown, // Wheel scroll down
-    Move, // Cursor movement
+    Move, // Cursor movement; also the wheel sideways, see Mouse.wheel_x
 };
 
 pub const Mouse = struct {
     event: MouseEvent,
     x: i32,
     y: i32,
+    // 0 left, 1 middle, 2 right: the button of a Down or Up, and the one
+    // held during a drag. 0 for everything else.
     button: u8,
     sequence: []const u8,
+    // Keys held with the mouse. Most terminals keep SHIFT with a button
+    // for selecting text and do not report it at all. Like the fields
+    // below, never set by the Windows code.
+    shift: bool = false,
+    alt: bool = false,
+    ctrl: bool = false,
+    // A Move with a button held; `button` says which.
+    drag: bool = false,
+    // The wheel sideways: -1 left, 1 right, else 0. Its event is .Move,
+    // as it always was: two more values in MouseEvent would break every
+    // switch over it.
+    wheel_x: i8 = 0,
 };
 
 pub const InputEvent = union(enum) {
@@ -280,9 +294,11 @@ fn split(bytes: []const u8) ?Piece {
     }
 }
 
-/// True for a report of mouse movement with no button held.
+/// True for a report of mouse movement with no button held, whatever
+/// modifier keys are.
 fn isHover(bytes: []const u8) bool {
-    return std.mem.startsWith(u8, bytes, "\x1b[<35;") and
+    const code = mouseCode(bytes) orelse return false;
+    return code.kind == .button and code.motion and code.low == 3 and
         parseMouse(bytes) != null;
 }
 
@@ -475,34 +491,70 @@ fn nowMs() u64 {
         @as(u64, @intCast(ts.nsec)) / 1_000_000;
 }
 
-/// Parses an SGR mouse report, `ESC [ < button ; x ; y M` (or `m`).
+/// The first number of an SGR mouse report, which is a sum of these bits.
+const MouseCode = packed struct(u8) {
+    low: u2, // which button or wheel direction; 3 with .button: none
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+    motion: bool,
+    kind: enum(u2) {
+        button, // left, middle, right
+        wheel, // up, down, left, right
+        extra, // the buttons on the side of some mice
+        _,
+    },
+};
+
+fn mouseCode(bytes: []const u8) ?MouseCode {
+    if (!std.mem.startsWith(u8, bytes, "\x1b[<")) return null;
+    const end = std.mem.indexOfScalar(u8, bytes, ';') orelse return null;
+    const number = std.fmt.parseInt(u8, bytes[3..end], 10) catch return null;
+    return @bitCast(number);
+}
+
+/// Parses an SGR mouse report, `ESC [ < code ; x ; y M` (or `m`).
 /// Returns null for anything else.
 fn parseMouse(bytes: []const u8) ?Mouse {
-    if (bytes.len < 4 or !std.mem.startsWith(u8, bytes, "\x1b[<"))
-        return null;
+    const code = mouseCode(bytes) orelse return null;
     const final = bytes[bytes.len - 1];
     if (final != 'M' and final != 'm') return null;
 
     var fields = std.mem.splitScalar(u8, bytes[3 .. bytes.len - 1], ';');
-    const button = std.fmt.parseInt(u8, fields.next() orelse "", 10) catch
-        return null;
+    _ = fields.next(); // the code
     const x: i32 = std.fmt.parseInt(u31, fields.next() orelse "", 10) catch
         return null;
     const y: i32 = std.fmt.parseInt(u31, fields.next() orelse "", 10) catch
         return null;
 
-    return .{
-        .event = switch (button) {
-            0, 1, 2 => if (final == 'M') .Down else .Up,
-            64 => .WheelUp,
-            65 => .WheelDown,
-            else => .Move,
-        },
+    var mouse: Mouse = .{
+        .event = .Move,
         .x = x - 1,
         .y = y - 1,
-        .button = if (button < 3) button else 0,
+        .button = 0,
         .sequence = bytes,
+        .shift = code.shift,
+        .alt = code.alt,
+        .ctrl = code.ctrl,
     };
+    switch (code.kind) {
+        .button => if (code.low != 3) {
+            mouse.button = code.low;
+            mouse.drag = code.motion;
+            if (!code.motion)
+                mouse.event = if (final == 'M') .Down else .Up;
+        },
+        .wheel => if (!code.motion) switch (code.low) {
+            0 => mouse.event = .WheelUp,
+            1 => mouse.event = .WheelDown,
+            2 => mouse.wheel_x = -1,
+            3 => mouse.wheel_x = 1,
+        },
+        // Nothing to tell them by yet, and a plain Down would be taken
+        // for the left button.
+        .extra, _ => {},
+    }
+    return mouse;
 }
 
 const ParsedKitty = struct {
@@ -1278,9 +1330,11 @@ const samples = [_]Sample{
     .{ .bytes = "\x1b[115;5u", .event = "CtrlChar's'" },
     .{ .bytes = "\x1b[27u", .event = "Escape" },
     .{ .bytes = "\x1b[27;1:3u", .event = "Escape:Release" },
-    .{ .bytes = "\x1b[<32;10;20M", .event = "mouse Move 9,19" }, // drag
+    .{ .bytes = "\x1b[<32;10;20M", .event = "mouse Move 9,19 drag0" },
     .{ .bytes = "\x1b[<0;1;1M", .event = "mouse Down 0,0" },
     .{ .bytes = "\x1b[<0;1;1m", .event = "mouse Up 0,0" },
+    .{ .bytes = "\x1b[<20;1;1m", .event = "mouse Up 0,0+shift+ctrl" },
+    .{ .bytes = "\x1b[<66;1;1M", .event = "mouse Move 0,0 wheel_x-1" },
     .{ .bytes = "\x1b[?62;4c", .event = "Other" }, // a late DA reply
     .{ .bytes = "\x1b[I", .event = "Other" }, // focus report
     .{ .bytes = "a", .event = "Char'a'" },
@@ -1315,10 +1369,22 @@ const Log = struct {
 
     fn event(self: *Log, ev: InputEvent) !void {
         switch (ev) {
-            .mouse => |m| try self.word(
-                "mouse {s} {d},{d}",
-                .{ @tagName(m.event), m.x, m.y },
-            ),
+            .mouse => |m| {
+                const gpa = testing.allocator;
+                try self.word(
+                    "mouse {s} {d},{d}",
+                    .{ @tagName(m.event), m.x, m.y },
+                );
+                if (m.drag)
+                    try self.text.print(gpa, " drag{d}", .{m.button})
+                else if (m.button != 0)
+                    try self.text.print(gpa, " button{d}", .{m.button});
+                if (m.wheel_x != 0)
+                    try self.text.print(gpa, " wheel_x{d}", .{m.wheel_x});
+                if (m.shift) try self.text.appendSlice(gpa, "+shift");
+                if (m.alt) try self.text.appendSlice(gpa, "+alt");
+                if (m.ctrl) try self.text.appendSlice(gpa, "+ctrl");
+            },
             .key => |k| {
                 try self.word("{s}", .{@tagName(k.type)});
                 const gpa = testing.allocator;
@@ -1595,8 +1661,23 @@ test "queue: only the last of several mouse movements in a row" {
     );
     // with a button held, every point of the line counts
     try expectEvents(
-        "mouse Move 0,0 | mouse Move 1,1 | mouse Move 2,2",
+        "mouse Move 0,0 drag0 | mouse Move 1,1 drag0 | mouse Move 2,2 drag0",
         &.{"\x1b[<32;1;1M\x1b[<32;2;2M\x1b[<32;3;3M"},
+    );
+    // the same with modifiers held, also when they change on the way
+    try expectEvents(
+        "mouse Move 1,1+shift | Char'a' | mouse Move 3,3",
+        &.{"\x1b[<39;1;1M\x1b[<39;2;2Ma\x1b[<51;3;3M\x1b[<35;4;4M"},
+    );
+    try expectEvents(
+        "mouse Move 0,0 drag2+ctrl | mouse Move 1,1 drag2+ctrl",
+        &.{"\x1b[<50;1;1M\x1b[<50;2;2M"},
+    );
+    // every step of the wheel counts, sideways too
+    try expectEvents(
+        "mouse Move 0,0 wheel_x1 | mouse Move 0,0 wheel_x1 | " ++
+            "mouse WheelUp 0,0+shift | mouse WheelUp 0,0+shift",
+        &.{"\x1b[<67;1;1M\x1b[<67;1;1M\x1b[<68;1;1M\x1b[<68;1;1M"},
     );
     // one whose end is not there yet replaces nothing
     try expectEvents(
@@ -1608,6 +1689,47 @@ test "queue: only the last of several mouse movements in a row" {
     _ = q.push("\x1b[<35;1;1M\x1b[<35;2;2Ma\x1b[<35;3;3M", 0);
     try testing.expectEqual(@as(i32, 1), q.nextMouse().?.x);
     try testing.expectEqual(@as(i32, 2), q.nextMouse().?.x);
+}
+
+test "mouse: every code, with every modifier" {
+    const Case = struct { code: u8, final: u8 = 'M', event: []const u8 };
+    const cases = [_]Case{
+        .{ .code = 0, .event = "Down 4,6" },
+        .{ .code = 1, .event = "Down 4,6 button1" },
+        .{ .code = 2, .event = "Down 4,6 button2" },
+        .{ .code = 0, .final = 'm', .event = "Up 4,6" },
+        .{ .code = 1, .final = 'm', .event = "Up 4,6 button1" },
+        .{ .code = 2, .final = 'm', .event = "Up 4,6 button2" },
+        .{ .code = 32, .event = "Move 4,6 drag0" },
+        .{ .code = 33, .event = "Move 4,6 drag1" },
+        .{ .code = 34, .event = "Move 4,6 drag2" },
+        .{ .code = 35, .event = "Move 4,6" },
+        .{ .code = 64, .event = "WheelUp 4,6" },
+        .{ .code = 65, .event = "WheelDown 4,6" },
+        .{ .code = 66, .event = "Move 4,6 wheel_x-1" },
+        .{ .code = 67, .event = "Move 4,6 wheel_x1" },
+        // a button on the side of the mouse is not the left one
+        .{ .code = 128, .event = "Move 4,6" },
+        .{ .code = 128, .final = 'm', .event = "Move 4,6" },
+        .{ .code = 160, .event = "Move 4,6" },
+    };
+    const mods = [_][]const u8{
+        "",      "+shift",      "+alt",      "+shift+alt",
+        "+ctrl", "+shift+ctrl", "+alt+ctrl", "+shift+alt+ctrl",
+    };
+
+    for (cases) |case| for (mods, 0..) |held, bits| {
+        var buf: [64]u8 = undefined;
+        const report = try std.fmt.bufPrint(
+            &buf,
+            "\x1b[<{d};5;7{c}",
+            .{ case.code + bits * 4, case.final },
+        );
+        var expected: Log = .{};
+        defer expected.deinit();
+        try expected.word("mouse {s}{s}", .{ case.event, held });
+        try expectEvents(expected.text.items, &.{report});
+    };
 }
 
 test "queue: numbers out of range are no event and no crash" {

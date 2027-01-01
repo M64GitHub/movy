@@ -456,16 +456,14 @@ pub const Manager = struct {
                     for (self.text_windows.items) |w| {
                         if (w.base_widget == active.ptr) {
                             // clean mouse coordinates
-                            const new_event: movy.input.InputEvent = switch (event) {
-                                .mouse => |mouse| .{ .mouse = .{
-                                    .event = mouse.event,
-                                    .x = mouse.x - self.screen.x - w.base_widget.x,
-                                    .y = mouse.y - self.screen.y - w.base_widget.y,
-                                    .button = mouse.button,
-                                    .sequence = mouse.sequence,
-                                } },
-                                .key => event,
-                            };
+                            var new_event = event;
+                            switch (new_event) {
+                                .mouse => |*mouse| {
+                                    mouse.x -= self.screen.x + w.base_widget.x;
+                                    mouse.y -= self.screen.y + w.base_widget.y;
+                                },
+                                .key => {},
+                            }
                             w.handleInputEvent(new_event);
                             //  TODO: make return type bool, and indicate
                             //        event consumed. When consumed, return.
