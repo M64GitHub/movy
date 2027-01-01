@@ -168,10 +168,11 @@ pub fn main() !void {
 
     // Create 8 sprites with increasing alpha and wave amplitude
     for (0..8) |i| {
+        var name_buf: [32]u8 = undefined; // Sprite keeps its own copy
         sprites[i] = try movy.graphic.Sprite.initFromPng(
             allocator,
             "demos/assets/sprite1.png",
-            try std.fmt.allocPrint(allocator, "sprite{d}", .{i}),
+            try std.fmt.bufPrint(&name_buf, "sprite{d}", .{i}),
         );
 
         // Apply graduated alpha transparency
@@ -247,10 +248,11 @@ pub fn main() !void {
 
     // Create 16 sprites arranged in circle
     for (0..16) |i| {
+        var name_buf: [32]u8 = undefined; // Sprite keeps its own copy
         circle_sprites[i] = try movy.graphic.Sprite.initFromPng(
             allocator,
             "demos/assets/sprite10x10-16.png",
-            try std.fmt.allocPrint(allocator, "circle_sprite{d}", .{i}),
+            try std.fmt.bufPrint(&name_buf, "circle_sprite{d}", .{i}),
         );
 
         try circle_sprites[i].splitByWidth(allocator, 10);
