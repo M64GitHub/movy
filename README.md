@@ -23,6 +23,8 @@
 > ```sh
 > zig build run-claude-mouse-demo
 > ```
+>
+> [Info about Claude in this repo](#how-movy-is-made)
 
 
 
